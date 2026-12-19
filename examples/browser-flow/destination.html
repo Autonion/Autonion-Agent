@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Autonion demo — destination form</title>
+<style>
+  body { font: 16px system-ui; background: #111827; color: #f9fafb; max-width: 680px; margin: 40px auto; padding: 0 24px; }
+  h1 { font-size: 28px; } p { color: #a5b4c7; }
+  form { display: grid; gap: 18px; background: #1f2937; padding: 24px; border-radius: 16px; }
+  label { display: grid; gap: 6px; } input, button { padding: 12px; border-radius: 8px; font: inherit; border: 1px solid #64748b; }
+  button { background: #06b6d4; color: #111827; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; margin-top: 24px; }
+  td, th { text-align: left; padding: 10px; border-bottom: 1px solid #374151; }
+</style>
+<h1>Destination form</h1>
+<p>This demo saves records only in this page. Reloading clears them. No account or network request is created.</p>
+<form id="entry">
+  <label>First name<input id="first_name" name="first_name" required></label>
+  <label>Last name<input id="last_name" name="last_name" required></label>
+  <label>Email<input id="email" name="email" type="email" required></label>
+  <button id="save" type="submit">Save record</button>
+</form>
+<p id="status" role="status">0 records saved</p>
+<table><thead><tr><th>First name</th><th>Last name</th><th>Email</th></tr></thead><tbody id="saved"></tbody></table>
+<script>
+  document.querySelector('#entry').addEventListener('submit', event => {
+    event.preventDefault();
+    const row = document.createElement('tr');
+    for (const name of ['first_name', 'last_name', 'email']) {
+      const cell = document.createElement('td');
+      cell.textContent = event.target.elements[name].value;
+      row.append(cell);
+    }
+    document.querySelector('#saved').append(row);
+    document.querySelector('#status').textContent = `${document.querySelector('#saved').children.length} records saved`;
+    event.target.reset();
+  });
+</script>
+</html>

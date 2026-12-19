@@ -4,6 +4,7 @@ import '../../core/config/platform_config.dart';
 import '../../core/services/logging_service.dart';
 import '../../features/ai/providers/ai_provider_notifier.dart';
 import '../../features/browser_automation/services/browser_launcher_service.dart';
+import '../../features/browser_automation/services/flow_browser_service.dart';
 import '../../features/clipboard/services/clipboard_sync_service.dart';
 import '../../features/connection/providers/connection_provider.dart';
 import '../../features/connection/services/device_info_service.dart';
@@ -60,6 +61,9 @@ Future<void> setupServiceLocator() async {
     ),
   );
   getIt.registerLazySingleton<WebSocketService>(() => WebSocketService());
+  getIt.registerLazySingleton<FlowBrowserService>(
+    () => FlowBrowserService(getIt<WebSocketService>()),
+  );
   getIt.registerLazySingleton<DiscoveryService>(
     () => DiscoveryService(getIt<DeviceInfoService>()),
   );
@@ -126,6 +130,7 @@ Future<void> setupServiceLocator() async {
     );
 
     final flowExecution = FlowExecutionService(
+      browser: getIt<FlowBrowserService>(),
       input: inputSim,
       a11y: a11y,
       bridge: pythonBridge,

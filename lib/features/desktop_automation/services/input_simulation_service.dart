@@ -43,6 +43,9 @@ class InputSimulationService {
       'appPath': action.appPath,
       'direction': action.direction,
       'amount': action.amount,
+      if (action.scrollDistancePx != null)
+        'scrollDistancePx': action.scrollDistancePx,
+      if (action.scrollTarget != null) 'scrollTarget': action.scrollTarget,
       'keys': action.keys,
       'durationMs': action.durationMs,
       'button': action.button,

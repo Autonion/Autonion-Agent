@@ -153,7 +153,10 @@ enum UITargetMode {
   uiaAttribute,
 
   /// Match by the stable ID derived from the accessibility tree.
-  stableId;
+  stableId,
+
+  /// Explicit browser connection, tab, frame, and CSS selector.
+  browserDom;
 
   String get displayName {
     switch (this) {
@@ -163,6 +166,8 @@ enum UITargetMode {
         return 'UI Attribute Match';
       case UITargetMode.stableId:
         return 'Stable Element ID';
+      case UITargetMode.browserDom:
+        return 'Browser DOM';
     }
   }
 }
@@ -206,6 +211,7 @@ enum FlowTriggerType {
 /// to target specific on-screen elements.
 class UITargetSelector {
   final UITargetMode mode;
+  final Map<String, dynamic>? browser;
 
   // ── Coordinate mode ──
   final double? x;
@@ -226,14 +232,15 @@ class UITargetSelector {
   // ── UIA Attribute mode — disambiguation hints ──
   // Saved from the originally-picked element to disambiguate
   // when multiple elements share the same attributes.
-  final double? hintX;      // Center X of originally-picked element
-  final double? hintY;      // Center Y of originally-picked element
-  final double? hintWidth;  // Width of originally-picked element
+  final double? hintX; // Center X of originally-picked element
+  final double? hintY; // Center Y of originally-picked element
+  final double? hintWidth; // Width of originally-picked element
   final double? hintHeight; // Height of originally-picked element
-  final String? hintValue;  // Text/value of originally-picked element
+  final String? hintValue; // Text/value of originally-picked element
 
   const UITargetSelector({
     required this.mode,
+    this.browser,
     this.x,
     this.y,
     this.width,
@@ -301,6 +308,9 @@ class UITargetSelector {
 
   factory UITargetSelector.fromJson(Map<String, dynamic> json) {
     return UITargetSelector(
+      browser: json['browser'] == null
+          ? null
+          : Map<String, dynamic>.from(json['browser'] as Map),
       mode: UITargetMode.values.firstWhere(
         (m) => m.name == json['mode'],
         orElse: () => UITargetMode.coordinate,
@@ -325,6 +335,7 @@ class UITargetSelector {
 
   Map<String, dynamic> toJson() => {
     'mode': mode.name,
+    if (browser != null) 'browser': browser,
     if (x != null) 'x': x,
     if (y != null) 'y': y,
     if (width != null) 'width': width,
@@ -345,6 +356,8 @@ class UITargetSelector {
   /// User-readable summary for display in node cards.
   String get summary {
     switch (mode) {
+      case UITargetMode.browserDom:
+        return '${browser?['title'] ?? 'Browser'}: ${browser?['selector'] ?? '(pick element)'}';
       case UITargetMode.coordinate:
         if ((width ?? 0) > 0 && (height ?? 0) > 0) {
           return 'Area (${x?.toInt()}, ${y?.toInt()}) ${width!.toInt()}x${height!.toInt()}';
@@ -539,6 +552,14 @@ enum DataIteratorItemMode {
 /// Defines how to iterate through child elements of a UIA container
 /// (list, grid, table, etc.) discovered via the accessibility tree.
 class DataIteratorConfig {
+  /// CSS overrides relative to the selected DOM container/record.
+  final String rowSelector;
+  final String columnSelector;
+  final String fieldNames;
+
+  /// Combine consecutive flat items into a record (e.g. first/last/email).
+  final int groupSize;
+
   /// How to sort/order the discovered child elements.
   final IterationDirection direction;
 
@@ -568,6 +589,10 @@ class DataIteratorConfig {
   final String? childClassNameFilter;
 
   const DataIteratorConfig({
+    this.rowSelector = '',
+    this.columnSelector = '',
+    this.fieldNames = '',
+    this.groupSize = 1,
     this.direction = IterationDirection.vertical,
     this.itemMode = DataIteratorItemMode.auto,
     this.contextVariableName = 'current_item',
@@ -580,6 +605,10 @@ class DataIteratorConfig {
 
   factory DataIteratorConfig.fromJson(Map<String, dynamic> json) {
     return DataIteratorConfig(
+      rowSelector: json['rowSelector'] as String? ?? '',
+      columnSelector: json['columnSelector'] as String? ?? '',
+      fieldNames: json['fieldNames'] as String? ?? '',
+      groupSize: json['groupSize'] as int? ?? 1,
       direction: IterationDirection.values.firstWhere(
         (d) => d.name == json['direction'],
         orElse: () => IterationDirection.vertical,
@@ -599,6 +628,10 @@ class DataIteratorConfig {
   }
 
   Map<String, dynamic> toJson() => {
+    'rowSelector': rowSelector,
+    'columnSelector': columnSelector,
+    'fieldNames': fieldNames,
+    'groupSize': groupSize,
     'direction': direction.name,
     'itemMode': itemMode.name,
     'contextVariableName': contextVariableName,
@@ -612,6 +645,9 @@ class DataIteratorConfig {
   };
 
   /// User-readable summary, e.g. "Vertical, click each, 500ms".
+  DataIteratorConfig copyWith(Map<String, dynamic> changes) =>
+      DataIteratorConfig.fromJson({...toJson(), ...changes});
+
   String get summary {
     final parts = <String>[direction.displayName, itemMode.displayName];
     if (clickEachItem) parts.add('click each');
@@ -731,6 +767,79 @@ class FlowTrigger {
 //  FLOW NODE
 // ═══════════════════════════════════════════════════════════════════
 
+/// Screen points defining a scroll's direction, distance, and target midpoint.
+/// Coordinates are absolute desktop pixels, including negative monitor origins.
+class ScrollPath {
+  final double startX;
+  final double startY;
+  final double endX;
+  final double endY;
+
+  /// Native window/panel identity captured by the picker. The desktop worker
+  /// resolves this binding before input; screen coordinates remain a legacy
+  /// fallback for paths saved before target binding was available.
+  final Map<String, dynamic>? targetBinding;
+
+  const ScrollPath({
+    required this.startX,
+    required this.startY,
+    required this.endX,
+    required this.endY,
+    this.targetBinding,
+  });
+
+  factory ScrollPath.fromJson(Map<String, dynamic> json) => ScrollPath(
+    startX: (json['startX'] as num).toDouble(),
+    startY: (json['startY'] as num).toDouble(),
+    endX: (json['endX'] as num).toDouble(),
+    endY: (json['endY'] as num).toDouble(),
+    targetBinding: json['targetBinding'] is Map
+        ? Map<String, dynamic>.from(json['targetBinding'] as Map)
+        : null,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'startX': startX,
+    'startY': startY,
+    'endX': endX,
+    'endY': endY,
+    if (targetBinding != null) 'targetBinding': targetBinding,
+  };
+
+  bool get isValid =>
+      [startX, startY, endX, endY].every((value) => value.isFinite) &&
+      (startX != endX || startY != endY);
+
+  double get centerX => (startX + endX) / 2;
+  double get centerY => (startY + endY) / 2;
+
+  /// Travel along the dominant axis, in physical desktop pixels.
+  double get distance {
+    final dx = (endX - startX).abs();
+    final dy = (endY - startY).abs();
+    return dx > dy ? dx : dy;
+  }
+
+  /// Diagonal arrows use the dominant axis; ties use the vertical axis.
+  String get direction {
+    if (!isValid) {
+      throw StateError('Scroll Start and End must be different points.');
+    }
+    final dx = endX - startX;
+    final dy = endY - startY;
+    if (dx.abs() > dy.abs()) return dx > 0 ? 'right' : 'left';
+    return dy > 0 ? 'down' : 'up';
+  }
+
+  ScrollPath get reversed => ScrollPath(
+    startX: endX,
+    startY: endY,
+    endX: startX,
+    endY: startY,
+    targetBinding: targetBinding,
+  );
+}
+
 /// A single node in a Desktop flow graph.
 ///
 /// Each node has a type, label, canvas position, and type-specific
@@ -773,9 +882,35 @@ class DesktopFlowNode {
   /// For delay: wait duration in milliseconds.
   int? delayMs;
 
-  /// For scroll: direction ("up" or "down") and amount.
+  /// For scroll: wheel direction, click count, and optional screen points.
   String? scrollDirection;
   int? scrollAmount;
+  ScrollPath? scrollPath;
+
+  /// 'screen' reuses absolute points in any app. 'recordedApp' restores the
+  /// captured window and rebases the points when that window has moved.
+  String scrollTargetScope;
+
+  /// Wheel input is the safe default; measured distance is opt-in.
+  String scrollMode;
+
+  /// Explicit CSS pixels for browser targets; approximate visible travel for
+  /// native targets. For arrows this applies only with a custom distance source.
+  double? scrollDistance;
+
+  /// 'arrow' preserves the amount of existing Start/End flows even when they
+  /// contain a stale fallback scrollDistance. 'custom' overrides arrow length.
+  /// Browser DOM and saved non-arrow targets always use scrollDistance.
+  String scrollDistanceSource;
+
+  double get effectiveScrollDistance {
+    if (target?.mode != UITargetMode.browserDom &&
+        scrollDistanceSource != 'custom' &&
+        scrollPath != null) {
+      return scrollPath!.distance;
+    }
+    return scrollDistance ?? 500;
+  }
 
   /// For swipe: direction, distance (px), duration (ms), and optional start/end.
   String? swipeDirection;
@@ -851,6 +986,11 @@ class DesktopFlowNode {
     this.delayMs,
     this.scrollDirection,
     this.scrollAmount,
+    this.scrollPath,
+    this.scrollMode = 'wheel',
+    this.scrollDistance,
+    this.scrollDistanceSource = 'arrow',
+    this.scrollTargetScope = 'screen',
     this.swipeDirection,
     this.swipeDistance,
     this.swipeDuration,
@@ -904,7 +1044,18 @@ class DesktopFlowNode {
       appPath: json['appPath'] as String?,
       delayMs: json['delayMs'] as int?,
       scrollDirection: json['scrollDirection'] as String?,
-      scrollAmount: json['scrollAmount'] as int?,
+      scrollAmount: _readScrollAmount(json),
+      scrollMode: json['scrollMode'] as String? ?? 'wheel',
+      scrollDistance: (json['scrollDistance'] as num?)?.toDouble(),
+      scrollDistanceSource: json['scrollDistanceSource'] as String? ?? 'arrow',
+      scrollTargetScope:
+          json['scrollTargetScope'] as String? ??
+          ((json['scrollPath'] as Map?)?['targetBinding'] != null
+              ? 'recordedApp'
+              : 'screen'),
+      scrollPath: json['scrollPath'] != null
+          ? ScrollPath.fromJson(json['scrollPath'] as Map<String, dynamic>)
+          : null,
       swipeDirection: json['swipeDirection'] as String?,
       swipeDistance: json['swipeDistance'] as int?,
       swipeDuration: json['swipeDuration'] as int?,
@@ -929,11 +1080,13 @@ class DesktopFlowNode {
       unlockMethod: json['unlockMethod'] as String?,
       containerTarget: json['containerTarget'] != null
           ? UITargetSelector.fromJson(
-              json['containerTarget'] as Map<String, dynamic>)
+              json['containerTarget'] as Map<String, dynamic>,
+            )
           : null,
       dataIteratorConfig: json['dataIteratorConfig'] != null
           ? DataIteratorConfig.fromJson(
-              json['dataIteratorConfig'] as Map<String, dynamic>)
+              json['dataIteratorConfig'] as Map<String, dynamic>,
+            )
           : null,
       settleDelayMs: json['settleDelayMs'] as int?,
     );
@@ -956,6 +1109,13 @@ class DesktopFlowNode {
     if (delayMs != null) 'delayMs': delayMs,
     if (scrollDirection != null) 'scrollDirection': scrollDirection,
     if (scrollAmount != null) 'scrollAmount': scrollAmount,
+    if (scrollAmount != null) 'scrollAmountUnit': 'clicks',
+    if (scrollPath != null) 'scrollPath': scrollPath!.toJson(),
+    if (nodeType == DesktopFlowNodeType.scroll) 'scrollMode': scrollMode,
+    if (scrollDistance != null) 'scrollDistance': scrollDistance,
+    if (nodeType == DesktopFlowNodeType.scroll)
+      'scrollDistanceSource': scrollDistanceSource,
+    'scrollTargetScope': scrollTargetScope,
     if (swipeDirection != null) 'swipeDirection': swipeDirection,
     if (swipeDistance != null) 'swipeDistance': swipeDistance,
     if (swipeDuration != null) 'swipeDuration': swipeDuration,
@@ -1016,6 +1176,27 @@ class DesktopFlowNode {
       case DesktopFlowNodeType.screenshot:
         return 'Capture screen';
       case DesktopFlowNodeType.scroll:
+        if (scrollMode == 'distance') {
+          final path = target?.mode == UITargetMode.browserDom
+              ? null
+              : scrollPath;
+          if (path != null && !path.isValid) {
+            return 'Select different Start / End points';
+          }
+          return '${path?.direction ?? scrollDirection ?? "down"} '
+              '${target?.mode == UITargetMode.browserDom ? '' : '≈'}'
+              '${effectiveScrollDistance.toStringAsFixed(0)}px'
+              '${path != null
+                  ? scrollDistanceSource == 'custom'
+                        ? ' · Custom'
+                        : ' · Start → End'
+                  : ''}';
+        }
+        if (scrollPath != null && target?.mode != UITargetMode.browserDom) {
+          return scrollPath!.isValid
+              ? '${scrollPath!.direction} ×${scrollAmount ?? 3} · Start → End'
+              : 'Select different Start / End points';
+        }
         return '${scrollDirection ?? "down"} ×${scrollAmount ?? 3}';
       case DesktopFlowNodeType.swipe:
         if (swipeEndX != null && swipeEndY != null) {
@@ -1062,6 +1243,11 @@ class DesktopFlowNode {
     int? delayMs,
     String? scrollDirection,
     int? scrollAmount,
+    ScrollPath? scrollPath,
+    String? scrollMode,
+    double? scrollDistance,
+    String? scrollDistanceSource,
+    String? scrollTargetScope,
     String? swipeDirection,
     int? swipeDistance,
     int? swipeDuration,
@@ -1105,6 +1291,11 @@ class DesktopFlowNode {
       delayMs: delayMs ?? this.delayMs,
       scrollDirection: scrollDirection ?? this.scrollDirection,
       scrollAmount: scrollAmount ?? this.scrollAmount,
+      scrollPath: scrollPath ?? this.scrollPath,
+      scrollMode: scrollMode ?? this.scrollMode,
+      scrollDistance: scrollDistance ?? this.scrollDistance,
+      scrollDistanceSource: scrollDistanceSource ?? this.scrollDistanceSource,
+      scrollTargetScope: scrollTargetScope ?? this.scrollTargetScope,
       swipeDirection: swipeDirection ?? this.swipeDirection,
       swipeDistance: swipeDistance ?? this.swipeDistance,
       swipeDuration: swipeDuration ?? this.swipeDuration,
@@ -1138,6 +1329,16 @@ class DesktopFlowNode {
     if (value is double) return value;
     if (value is num) return value.toDouble();
     return null;
+  }
+
+  static int? _readScrollAmount(Map<String, dynamic> json) {
+    final amount = json['scrollAmount'] as int?;
+    // Older action-history exports copied raw wheel units into this field.
+    // The unit marker makes the migration idempotent for new flows.
+    if (amount != null && amount > 20 && json['scrollAmountUnit'] == null) {
+      return (amount / 120).round().clamp(1, 20);
+    }
+    return amount;
   }
 
   String get _conditionSummary {

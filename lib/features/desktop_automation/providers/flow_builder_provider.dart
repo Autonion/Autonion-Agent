@@ -197,6 +197,8 @@ class FlowBuilderProvider extends ChangeNotifier {
     } else if (type == DesktopFlowNodeType.scroll) {
       node.scrollDirection = 'down';
       node.scrollAmount = 3;
+      node.scrollDistance = 500;
+      node.scrollDistanceSource = 'custom';
     } else if (type == DesktopFlowNodeType.repeat) {
       node.repeatCount = 3;
     } else if (type == DesktopFlowNodeType.visualTrigger) {
@@ -209,7 +211,13 @@ class FlowBuilderProvider extends ChangeNotifier {
     } else if (type == DesktopFlowNodeType.unlock) {
       node.unlockMethod = 'password';
     } else if (type == DesktopFlowNodeType.dataIterator) {
-      node.dataIteratorConfig = const DataIteratorConfig();
+      node.dataIteratorConfig = const DataIteratorConfig(
+        clickEachItem: false,
+        continueOnError: false,
+      );
+      node.containerTarget = const UITargetSelector(
+        mode: UITargetMode.browserDom,
+      );
     }
 
     _currentFlow!.nodes.add(node);
@@ -410,6 +418,23 @@ class FlowBuilderProvider extends ChangeNotifier {
     );
     if (result['cancelled'] == true) return null;
     return result;
+  }
+
+  /// Picks or adjusts the Start/End markers that aim and direct wheel input.
+  Future<ScrollPath?> selectScrollPoints({
+    ScrollPath? initialPath,
+    bool bindTarget = true,
+  }) async {
+    final response = await _bridge.sendCommand('select_scroll_points', {
+      if (initialPath != null) 'initialPoints': initialPath.toJson(),
+      if (!bindTarget) 'bindTarget': false,
+    });
+    if (response is! Map || response['cancelled'] == true) return null;
+    final path = ScrollPath.fromJson(Map<String, dynamic>.from(response));
+    if (!path.isValid) {
+      throw StateError('Place Scroll Start and End at different positions.');
+    }
+    return path;
   }
 
   /// Opens a fullscreen marker overlay where the user clicks to place a
@@ -658,6 +683,21 @@ class FlowBuilderProvider extends ChangeNotifier {
     return _execution.executeFlow(flow, onProgress: onProgress);
   }
 
+  Future<String> testScroll(DesktopFlowNode node) async {
+    if (_execution.isRunning) {
+      throw StateError('A flow or test is already running.');
+    }
+    _executingNodeId = node.id;
+    final pending = _execution.testScroll(node.copyWith());
+    notifyListeners();
+    try {
+      return await pending;
+    } finally {
+      _executingNodeId = null;
+      notifyListeners();
+    }
+  }
+
   /// Stop the currently running flow.
   void stopFlow() {
     _execution.stopFlow();
@@ -752,7 +792,8 @@ class FlowBuilderProvider extends ChangeNotifier {
   // ── Unlock Admin Setup ──────────────────────────────────────
 
   /// Check whether the Autonion Unlock Helper service is installed and running.
-  Future<bool> isUnlockServiceReady() => _adminService.isUnlockServiceConfigured();
+  Future<bool> isUnlockServiceReady() =>
+      _adminService.isUnlockServiceConfigured();
 
   /// Check whether the current app instance is running elevated as Administrator.
   bool isRunningAsAdmin() => _adminService.isRunningAsAdmin();

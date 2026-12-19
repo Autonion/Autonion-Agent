@@ -1,0 +1,141 @@
+{
+  "id": "browser-people-demo",
+  "name": "Browser people to form (pick targets first)",
+  "description": "Open source.html and destination.html. Pick the source people container, destination inputs and Save record button before running. This example only saves rows in the local demo page.",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "start",
+      "nodeType": "start",
+      "label": "Start",
+      "x": 9800,
+      "y": 9850,
+      "settleDelayMs": 200
+    },
+    {
+      "id": "people",
+      "nodeType": "dataIterator",
+      "label": "Read source people",
+      "x": 10050,
+      "y": 9850,
+      "settleDelayMs": 200,
+      "containerTarget": {
+        "mode": "browserDom"
+      },
+      "dataIteratorConfig": {
+        "contextVariableName": "current_item",
+        "direction": "auto",
+        "clickEachItem": false,
+        "continueOnError": false,
+        "delayBetweenMs": 500,
+        "fieldNames": "first_name,last_name,email",
+        "groupSize": 1
+      }
+    },
+    {
+      "id": "first",
+      "nodeType": "typeText",
+      "label": "Fill first name",
+      "x": 10300,
+      "y": 9850,
+      "settleDelayMs": 200,
+      "target": {
+        "mode": "browserDom"
+      },
+      "text": "{{current_item.first_name}}",
+      "autoDetectInput": false
+    },
+    {
+      "id": "last",
+      "nodeType": "typeText",
+      "label": "Fill last name",
+      "x": 10550,
+      "y": 9850,
+      "settleDelayMs": 200,
+      "target": {
+        "mode": "browserDom"
+      },
+      "text": "{{current_item.last_name}}",
+      "autoDetectInput": false
+    },
+    {
+      "id": "email",
+      "nodeType": "typeText",
+      "label": "Fill email",
+      "x": 10800,
+      "y": 9850,
+      "settleDelayMs": 200,
+      "target": {
+        "mode": "browserDom"
+      },
+      "text": "{{current_item.email}}",
+      "autoDetectInput": false
+    },
+    {
+      "id": "save",
+      "nodeType": "click",
+      "label": "Save demo record",
+      "x": 11050,
+      "y": 9850,
+      "settleDelayMs": 200,
+      "target": {
+        "mode": "browserDom"
+      }
+    },
+    {
+      "id": "done",
+      "nodeType": "done",
+      "label": "Done",
+      "x": 10050,
+      "y": 10100,
+      "settleDelayMs": 200
+    }
+  ],
+  "edges": [
+    {
+      "id": "e0",
+      "fromNodeId": "start",
+      "toNodeId": "people",
+      "label": "success"
+    },
+    {
+      "id": "e1",
+      "fromNodeId": "people",
+      "toNodeId": "first",
+      "label": "body"
+    },
+    {
+      "id": "e2",
+      "fromNodeId": "first",
+      "toNodeId": "last",
+      "label": "success"
+    },
+    {
+      "id": "e3",
+      "fromNodeId": "last",
+      "toNodeId": "email",
+      "label": "success"
+    },
+    {
+      "id": "e4",
+      "fromNodeId": "email",
+      "toNodeId": "save",
+      "label": "success"
+    },
+    {
+      "id": "e5",
+      "fromNodeId": "save",
+      "toNodeId": "people",
+      "label": "success"
+    },
+    {
+      "id": "e6",
+      "fromNodeId": "people",
+      "toNodeId": "done",
+      "label": "done"
+    }
+  ],
+  "trigger": {
+    "type": "manual"
+  }
+}

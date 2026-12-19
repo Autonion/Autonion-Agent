@@ -12,8 +12,10 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/di/service_locator.dart';
 import '../../features/desktop_automation/models/desktop_flow_models.dart';
 import '../../features/desktop_automation/providers/flow_builder_provider.dart';
-import '../../features/desktop_automation/services/python_bridge_service.dart';
 import '../theme/app_colors.dart';
+import '../widgets/browser_target_editor.dart';
+import '../widgets/flow_tooltip.dart';
+import '../../features/desktop_automation/services/flow_execution_service.dart';
 
 /// Production-grade visual flow builder with infinite canvas, draggable nodes,
 /// edge drawing, node palette, and configuration panel.
@@ -27,6 +29,8 @@ class FlowBuilderScreen extends StatefulWidget {
 class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
   final TransformationController _transformCtrl = TransformationController();
   String? _draggingNodeId;
+  final Map<String, String> _scrollTestResults = {};
+  bool _testingScroll = false;
 
   static const double _canvasSize = 20000.0;
 
@@ -116,28 +120,42 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
             }
             return KeyEventResult.ignored;
           },
-          child: Column(
-            children: [
-              // ── Toolbar ──────────────────────────────
-              _buildToolbar(provider, flow),
-              // ── Main content ─────────────────────────
-              Expanded(
-                child: Row(
-                  children: [
-                    // ── Node Palette (left) ────────────
-                    _buildNodePalette(provider),
-                    // ── Canvas (center) ────────────────
-                    Expanded(child: _buildCanvas(provider, flow)),
-                    // ── Config Panel (right) ───────────
-                    if (provider.selectedNode != null)
-                      _buildConfigPanel(provider),
-                  ],
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              // Keep the canvas and settings usable while a split window is
+              // resized. Scroll the workspace when its controls cannot fit.
+              final width = math.max(constraints.maxWidth, 800.0);
+              final height = math.max(constraints.maxHeight, 360.0);
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: width,
+                  child: SingleChildScrollView(
+                    child: SizedBox(
+                      height: height,
+                      child: Column(
+                        children: [
+                          _buildToolbar(provider, flow),
+                          Expanded(
+                            child: Row(
+                              children: [
+                                _buildNodePalette(provider),
+                                Expanded(child: _buildCanvas(provider, flow)),
+                                if (provider.selectedNode != null)
+                                  _buildConfigPanel(provider),
+                              ],
+                            ),
+                          ),
+                          if (provider.progressLog.isNotEmpty ||
+                              provider.isExecuting)
+                            _buildExecutionLog(provider),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-              // ── Execution Log ────────────────────────
-              if (provider.progressLog.isNotEmpty || provider.isExecuting)
-                _buildExecutionLog(provider),
-            ],
+              );
+            },
           ),
         );
       },
@@ -175,12 +193,16 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
                   size: 18,
                 ),
                 const SizedBox(width: 8),
-                Text(
-                  flow.name,
-                  style: const TextStyle(
-                    color: AppColors.textPrimary,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
+                Flexible(
+                  child: Text(
+                    flow.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: AppColors.textPrimary,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
                 if (provider.isDirty)
@@ -195,7 +217,10 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
             ),
           ),
           // Trigger indicator
-          _buildTriggerChip(flow.trigger),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: _buildTriggerChip(flow.trigger),
+          ),
           const SizedBox(width: 12),
           // Save button
           _toolbarButton(
@@ -250,11 +275,15 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
               color: AppColors.secondary,
             ),
             const SizedBox(width: 6),
-            Text(
-              trigger.summary,
-              style: const TextStyle(
-                color: AppColors.textSecondary,
-                fontSize: 12,
+            Flexible(
+              child: Text(
+                trigger.summary,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: AppColors.textSecondary,
+                  fontSize: 12,
+                ),
               ),
             ),
           ],
@@ -340,11 +369,6 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
                 return _PaletteItem(
                   type: type,
                   onTap: () async {
-                    // Data Iterator — redirect to Coming Soon dialog
-                    if (type == DesktopFlowNodeType.dataIterator) {
-                      _showComingSoonDialog();
-                      return;
-                    }
                     // Unlock node — requires Administrator permission once for background service & firewall setup
                     if (type == DesktopFlowNodeType.unlock) {
                       await _handleUnlockNodeAdd(provider);
@@ -543,7 +567,8 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
                         _buildOutputPort(
                           provider: provider,
                           node: node,
-                          label: node.nodeType == DesktopFlowNodeType.conditional
+                          label:
+                              node.nodeType == DesktopFlowNodeType.conditional
                               ? 'true'
                               : 'success',
                           color: AppColors.success,
@@ -554,7 +579,8 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
                         _buildOutputPort(
                           provider: provider,
                           node: node,
-                          label: node.nodeType == DesktopFlowNodeType.conditional
+                          label:
+                              node.nodeType == DesktopFlowNodeType.conditional
                               ? 'false'
                               : 'failure',
                           color: AppColors.error,
@@ -629,7 +655,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           _pendingEdgeLabel = null;
         });
       },
-      child: Tooltip(
+      child: FlowTooltip(
         message: '$label — drag to connect',
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -853,7 +879,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         break;
 
       case DesktopFlowNodeType.dataIterator:
-        widgets.add(_buildComingSoonSection());
+        widgets.add(_buildDataIteratorSection(provider, node));
         break;
 
       default:
@@ -870,19 +896,20 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SwitchListTile(
-          value: node.autoDetectInput,
-          contentPadding: EdgeInsets.zero,
-          activeColor: AppColors.primary,
-          title: const Text(
-            'Auto detect input field',
-            style: TextStyle(color: AppColors.textPrimary, fontSize: 13),
+        if (node.target?.mode != UITargetMode.browserDom)
+          SwitchListTile(
+            value: node.autoDetectInput,
+            contentPadding: EdgeInsets.zero,
+            activeColor: AppColors.primary,
+            title: const Text(
+              'Auto detect input field',
+              style: TextStyle(color: AppColors.textPrimary, fontSize: 13),
+            ),
+            onChanged: (value) {
+              node.autoDetectInput = value;
+              provider.updateNode(node);
+            },
           ),
-          onChanged: (value) {
-            node.autoDetectInput = value;
-            provider.updateNode(node);
-          },
-        ),
         _buildTargetSection(
           provider,
           node,
@@ -894,20 +921,21 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           provider.updateNode(node);
         }, maxLines: 3),
         const SizedBox(height: 4),
-        _buildDropdown<String>(
-          label: 'Post action',
-          value: node.postAction ?? 'none',
-          items: const [
-            DropdownMenuItem(value: 'none', child: Text('None')),
-            DropdownMenuItem(value: 'enter', child: Text('Press Enter')),
-            DropdownMenuItem(value: 'tab', child: Text('Press Tab')),
-            DropdownMenuItem(value: 'escape', child: Text('Press Escape')),
-          ],
-          onChanged: (val) {
-            node.postAction = val;
-            provider.updateNode(node);
-          },
-        ),
+        if (node.target?.mode != UITargetMode.browserDom)
+          _buildDropdown<String>(
+            label: 'Post action',
+            value: node.postAction ?? 'none',
+            items: const [
+              DropdownMenuItem(value: 'none', child: Text('None')),
+              DropdownMenuItem(value: 'enter', child: Text('Press Enter')),
+              DropdownMenuItem(value: 'tab', child: Text('Press Tab')),
+              DropdownMenuItem(value: 'escape', child: Text('Press Escape')),
+            ],
+            onChanged: (val) {
+              node.postAction = val;
+              provider.updateNode(node);
+            },
+          ),
       ],
     );
   }
@@ -1472,7 +1500,9 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
             decoration: BoxDecoration(
               color: AppColors.background,
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: AppColors.accent.withValues(alpha: 0.4)),
+              border: Border.all(
+                color: AppColors.accent.withValues(alpha: 0.4),
+              ),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1778,10 +1808,11 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
   //  NODE CREATION & UNLOCK ADMIN SETUP
   // ═══════════════════════════════════════════════════════
 
-  void _addNodeToCanvas(FlowBuilderProvider provider, DesktopFlowNodeType type) {
-    final sceneCenter = _transformCtrl.toScene(
-      const Offset(520, 280),
-    );
+  void _addNodeToCanvas(
+    FlowBuilderProvider provider,
+    DesktopFlowNodeType type,
+  ) {
+    final sceneCenter = _transformCtrl.toScene(const Offset(520, 280));
     final r = math.Random();
     provider.addNode(
       type,
@@ -1807,13 +1838,18 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
       _showAdminServiceProgressDialog();
       final success = await provider.setupUnlockService();
       if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop(); // dismiss loading dialog
+        Navigator.of(
+          context,
+          rootNavigator: true,
+        ).pop(); // dismiss loading dialog
       }
       if (success) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-              content: Text('Autonion Unlock Helper service configured successfully.'),
+              content: Text(
+                'Autonion Unlock Helper service configured successfully.',
+              ),
               backgroundColor: AppColors.success,
             ),
           );
@@ -2045,412 +2081,225 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
   }
 
   // ═══════════════════════════════════════════════════════
-  //  DATA ITERATOR — COMING SOON
+  //  DATA ITERATOR
   // ═══════════════════════════════════════════════════════
 
-  /// Shows a styled "Coming Soon" dialog when the user taps
-  /// the Data Iterator node in the palette.
-  void _showComingSoonDialog() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: AppColors.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(
-            color: const Color(0xFF06b6d4).withValues(alpha: 0.3),
-          ),
-        ),
-        contentPadding: const EdgeInsets.fromLTRB(24, 20, 24, 16),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: const Color(0xFF06b6d4).withValues(alpha: 0.1),
-              ),
-              child: const Icon(
-                Icons.rocket_launch_rounded,
-                color: Color(0xFF06b6d4),
-                size: 36,
-              ),
-            ),
-            const SizedBox(height: 16),
-            const Text(
-              'Data Iterator',
-              style: TextStyle(
-                color: AppColors.textPrimary,
-                fontSize: 18,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Coming in Future updates,\nstay tuned!',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: AppColors.textSecondary,
-                fontSize: 14,
-                height: 1.5,
-              ),
-            ),
-            const SizedBox(height: 20),
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF06b6d4),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-                child: const Text('Got it'),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// Builds a "Coming Soon" placeholder widget shown in the config panel
-  /// when a Data Iterator node is selected (e.g. from an old saved flow).
-  Widget _buildComingSoonSection() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF06b6d4).withValues(alpha: 0.06),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: const Color(0xFF06b6d4).withValues(alpha: 0.25),
-        ),
-      ),
-      child: Column(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: const Color(0xFF06b6d4).withValues(alpha: 0.12),
-            ),
-            child: const Icon(
-              Icons.rocket_launch_rounded,
-              color: Color(0xFF06b6d4),
-              size: 28,
-            ),
-          ),
-          const SizedBox(height: 12),
-          const Text(
-            'Coming in Future updates,\nstay tuned!',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: AppColors.textSecondary,
-              fontSize: 13,
-              height: 1.5,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ═══════════════════════════════════════════════════════
-  //  DATA ITERATOR NODE CONFIG (kept for backward compat)
-  // ═══════════════════════════════════════════════════════
-
+  /// Configure the source, preview records, and map fields into body nodes.
   Widget _buildDataIteratorSection(
     FlowBuilderProvider provider,
     DesktopFlowNode node,
   ) {
-    final target = node.containerTarget;
     final config = node.dataIteratorConfig ?? const DataIteratorConfig();
+    final dom = node.containerTarget?.mode == UITargetMode.browserDom;
+    void update(Map<String, dynamic> values) {
+      node.dataIteratorConfig = config.copyWith(values);
+      provider.updateNode(node);
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SizedBox(height: 4),
-
-        // ── Pick Container button ──
-        SizedBox(
-          width: double.infinity,
-          child: ElevatedButton.icon(
-            onPressed: () => _selectContainerElement(provider, node),
-            icon: const Icon(Icons.ads_click, size: 18),
-            label: Text(
-              target != null
-                  ? 'Re-pick Container Element'
-                  : 'Pick Container Element',
+        const SizedBox(height: 8),
+        _buildDropdown<String>(
+          label: 'Data source',
+          value: dom ? 'dom' : 'desktop',
+          items: const [
+            DropdownMenuItem(value: 'dom', child: Text('Browser DOM')),
+            DropdownMenuItem(
+              value: 'desktop',
+              child: Text('Desktop accessibility'),
             ),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF06b6d4),
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
-          ),
+          ],
+          onChanged: (value) {
+            node.containerTarget = value == 'dom'
+                ? const UITargetSelector(mode: UITargetMode.browserDom)
+                : null;
+            node.dataIteratorConfig = config.copyWith({
+              'clickEachItem': false,
+              'continueOnError': false,
+            });
+            provider.updateNode(node);
+          },
         ),
-
-        const SizedBox(height: 10),
-
-        // ── Container element summary ──
-        if (target != null &&
-            ((target.name ?? '').isNotEmpty ||
-                (target.role ?? '').isNotEmpty ||
-                (target.automationId ?? '').isNotEmpty))
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: AppColors.background,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: const Color(0xFF06b6d4).withValues(alpha: 0.4),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      Icons.check_circle,
-                      size: 14,
-                      color: AppColors.success,
-                    ),
-                    const SizedBox(width: 6),
-                    const Text(
-                      'CONTAINER ELEMENT',
-                      style: TextStyle(
-                        color: AppColors.textMuted,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.2,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                if ((target.name ?? '').isNotEmpty)
-                  _attributeRow('Name', target.name!),
-                if ((target.role ?? '').isNotEmpty)
-                  _attributeRow(
-                    'Role',
-                    '${target.role!} (${_uiaRoleName(target.role!)})',
-                  ),
-                if ((target.automationId ?? '').isNotEmpty)
-                  _attributeRow('ID', target.automationId!),
-                if ((target.className ?? '').isNotEmpty)
-                  _attributeRow('Class', target.className!),
-              ],
-            ),
+        if (dom)
+          BrowserTargetEditor(
+            key: ValueKey('container-${node.id}'),
+            target: node.containerTarget,
+            onChanged: (target) {
+              node.containerTarget = target;
+              provider.updateNode(node);
+            },
           )
-        else
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: AppColors.background,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: AppColors.border),
-            ),
-            child: const Text(
-              'No container selected yet.\nPick a list, grid, or table element from the screen.',
-              style: TextStyle(
-                color: AppColors.textMuted,
-                fontSize: 11,
-                fontStyle: FontStyle.italic,
-              ),
-              textAlign: TextAlign.center,
-            ),
+        else ...[
+          OutlinedButton.icon(
+            onPressed: () => _selectContainerElement(provider, node),
+            icon: const Icon(Icons.ads_click),
+            label: const Text('Pick desktop container'),
           ),
-
-        // ── Preview Children button ──
-        if (target != null) ...[
-          const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            child: OutlinedButton.icon(
-              onPressed: () => _previewChildren(provider, node),
-              icon: const Icon(Icons.visibility_outlined, size: 16),
-              label: const Text('Preview Children'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: const Color(0xFF06b6d4),
-                side: const BorderSide(color: Color(0xFF06b6d4), width: 1),
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-            ),
+          Text(
+            node.containerTarget?.summary ?? 'Select a list, grid, or table.',
           ),
         ],
-
-        const SizedBox(height: 12),
-
-        // ── Direction dropdown ──
+        if (dom) ...[
+          _configField(
+            'Row selector (optional)',
+            config.rowSelector,
+            (v) => update({'rowSelector': v}),
+            hintText: 'Auto-detect, or e.g. .record',
+          ),
+          _configField(
+            'Column selector (optional)',
+            config.columnSelector,
+            (v) => update({'columnSelector': v}),
+            hintText: 'Relative to each row, e.g. .value',
+          ),
+          _configField(
+            'Field names (comma separated)',
+            config.fieldNames,
+            (v) => update({'fieldNames': v}),
+            hintText: 'first_name, last_name, email',
+          ),
+          _configField(
+            'Items per record',
+            '${config.groupSize}',
+            (v) => update({'groupSize': int.tryParse(v) ?? 1}),
+            isNumber: true,
+          ),
+          const Text(
+            'Use 1 for a table row or card. Use 3 if first name, last name and email are three consecutive flat items. Preview to check the mapping.',
+            style: TextStyle(fontSize: 11),
+          ),
+        ] else
+          _buildDropdown<String>(
+            label: 'Item detection',
+            value: config.itemMode.name,
+            items: DataIteratorItemMode.values
+                .map(
+                  (mode) => DropdownMenuItem(
+                    value: mode.name,
+                    child: Text(mode.displayName),
+                  ),
+                )
+                .toList(),
+            onChanged: (v) => update({'itemMode': v}),
+          ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: node.containerTarget == null
+              ? null
+              : () => _previewIteratorRecords(node),
+          icon: const Icon(Icons.table_chart_outlined),
+          label: const Text('Preview rows and variables'),
+        ),
         _buildDropdown<String>(
-          label: 'Iteration Direction',
+          label: 'Iteration direction',
           value: config.direction.name,
           items: IterationDirection.values
-              .map((d) => DropdownMenuItem(
-                    value: d.name,
-                    child: Text(d.displayName),
-                  ))
+              .map(
+                (d) =>
+                    DropdownMenuItem(value: d.name, child: Text(d.displayName)),
+              )
               .toList(),
-          onChanged: (value) {
-            if (value == null) return;
-            final dir = IterationDirection.values.firstWhere(
-              (d) => d.name == value,
-              orElse: () => IterationDirection.vertical,
-            );
-            node.dataIteratorConfig = DataIteratorConfig(
-              direction: dir,
-              contextVariableName: config.contextVariableName,
-              delayBetweenMs: config.delayBetweenMs,
-              clickEachItem: config.clickEachItem,
-              continueOnError: config.continueOnError,
-            );
-            provider.updateNode(node);
-          },
+          onChanged: (v) => update({'direction': v}),
         ),
-
-        // ── Delay between iterations ──
         _configField(
-          'Delay between items (ms)',
-          config.delayBetweenMs.toString(),
-          (val) {
-            node.dataIteratorConfig = DataIteratorConfig(
-              direction: config.direction,
-              contextVariableName: config.contextVariableName,
-              delayBetweenMs: int.tryParse(val) ?? 500,
-              clickEachItem: config.clickEachItem,
-              continueOnError: config.continueOnError,
-            );
-            provider.updateNode(node);
-          },
+          'Delay between records (ms)',
+          '${config.delayBetweenMs}',
+          (v) => update({'delayBetweenMs': int.tryParse(v) ?? 500}),
           isNumber: true,
         ),
-
-        // ── Click each item toggle ──
-        SwitchListTile(
-          value: config.clickEachItem,
-          contentPadding: EdgeInsets.zero,
-          activeColor: const Color(0xFF06b6d4),
-          title: const Text(
-            'Click each item before body',
-            style: TextStyle(color: AppColors.textPrimary, fontSize: 13),
-          ),
-          subtitle: const Text(
-            'Clicks the child element to select/focus it',
-            style: TextStyle(color: AppColors.textMuted, fontSize: 10),
-          ),
-          onChanged: (value) {
-            node.dataIteratorConfig = DataIteratorConfig(
-              direction: config.direction,
-              contextVariableName: config.contextVariableName,
-              delayBetweenMs: config.delayBetweenMs,
-              clickEachItem: value,
-              continueOnError: config.continueOnError,
-            );
-            provider.updateNode(node);
-          },
-        ),
-
-        // ── Continue on error toggle ──
-        SwitchListTile(
-          value: config.continueOnError,
-          contentPadding: EdgeInsets.zero,
-          activeColor: const Color(0xFF06b6d4),
-          title: const Text(
-            'Continue on error',
-            style: TextStyle(color: AppColors.textPrimary, fontSize: 13),
-          ),
-          subtitle: const Text(
-            'Skip failed items and continue iterating',
-            style: TextStyle(color: AppColors.textMuted, fontSize: 10),
-          ),
-          onChanged: (value) {
-            node.dataIteratorConfig = DataIteratorConfig(
-              direction: config.direction,
-              contextVariableName: config.contextVariableName,
-              delayBetweenMs: config.delayBetweenMs,
-              clickEachItem: config.clickEachItem,
-              continueOnError: value,
-            );
-            provider.updateNode(node);
-          },
-        ),
-
-        const SizedBox(height: 8),
-
-        // ── Context variables info ──
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: const Color(0xFF06b6d4).withValues(alpha: 0.06),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(
-              color: const Color(0xFF06b6d4).withValues(alpha: 0.25),
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'CONTEXT VARIABLES',
-                style: TextStyle(
-                  color: AppColors.textMuted,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.2,
-                ),
-              ),
-              const SizedBox(height: 6),
-              _variableRow('{{${config.contextVariableName}}}',
-                  "Current item's text"),
-              _variableRow('{{current_index}}', 'Iteration index (0-based)'),
-              _variableRow('{{total_items}}', 'Total number of items'),
-              const SizedBox(height: 6),
-              const Text(
-                'Use these in a Type Text node to insert per-item data.',
-                style: TextStyle(
-                  color: AppColors.textMuted,
-                  fontSize: 10,
-                  fontStyle: FontStyle.italic,
-                ),
-              ),
-            ],
-          ),
-        ),
-
-        const SizedBox(height: 8),
-
-        // ── Variable name field ──
         _configField(
           'Variable name',
           config.contextVariableName,
-          (val) {
-            node.dataIteratorConfig = DataIteratorConfig(
-              direction: config.direction,
-              contextVariableName: val.isNotEmpty ? val : 'current_item',
-              delayBetweenMs: config.delayBetweenMs,
-              clickEachItem: config.clickEachItem,
-              continueOnError: config.continueOnError,
-            );
-            provider.updateNode(node);
-          },
+          (v) => update({'contextVariableName': v}),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          value: config.clickEachItem,
+          title: const Text(
+            'Click each record before body',
+            style: TextStyle(fontSize: 13),
+          ),
+          onChanged: (v) => update({'clickEachItem': v}),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          value: config.continueOnError,
+          title: const Text(
+            'Continue through failed records',
+            style: TextStyle(fontSize: 13),
+          ),
+          subtitle: const Text(
+            'Failures remain visible in the final result.',
+            style: TextStyle(fontSize: 11),
+          ),
+          onChanged: (v) => update({'continueOnError': v}),
+        ),
+        const SizedBox(height: 8),
+        _variableRow('{{${config.contextVariableName}}}', 'Whole record'),
+        _variableRow(
+          '{{${config.contextVariableName}.column_1}}',
+          'First DOM column',
+        ),
+        _variableRow('{{current_index}}', 'Record index (0-based)'),
+        _variableRow('{{total_items}}', 'Record count'),
+        const SizedBox(height: 8),
+        const Text(
+          'Connect Body → Type Text nodes → back to this iterator. Connect Done → the next step. Each Type Text node can target a different browser and use a named field, e.g. {{current_item.first_name}}.\n\nDOM extraction snapshots loaded records. Load further pages or virtualized rows before extracting.',
+          style: TextStyle(fontSize: 11),
         ),
       ],
     );
+  }
+
+  Future<void> _previewIteratorRecords(DesktopFlowNode node) async {
+    try {
+      final result = await getIt<FlowExecutionService>().previewIterator(node);
+      if (!mounted) return;
+      final rows = (result['children'] as List?) ?? [];
+      final variable =
+          node.dataIteratorConfig?.contextVariableName ?? 'current_item';
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(
+            '${rows.length} records · ${result['mode'] ?? 'Desktop'}',
+          ),
+          content: SizedBox(
+            width: 680,
+            height: 420,
+            child: ListView(
+              children: [
+                if (result['note'] != null) Text(result['note'].toString()),
+                for (var i = 0; i < rows.length; i++)
+                  ListTile(
+                    title: Text(
+                      'Record ${i + 1}: ${rows[i]['name'] ?? rows[i]['value'] ?? ''}',
+                    ),
+                    subtitle: SelectableText(
+                      (rows[i]['fields'] as Map? ?? {}).entries
+                          .map((e) => '{{$variable.${e.key}}} = ${e.value}')
+                          .join('\n'),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Preview failed: $error')));
+      }
+    }
   }
 
   Widget _variableRow(String variable, String description) {
@@ -2478,10 +2327,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           Expanded(
             child: Text(
               description,
-              style: const TextStyle(
-                color: AppColors.textMuted,
-                fontSize: 10,
-              ),
+              style: const TextStyle(color: AppColors.textMuted, fontSize: 10),
             ),
           ),
         ],
@@ -2521,273 +2367,20 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
       if (!mounted) return;
       final elName =
           el['name'] as String? ?? el['role'] as String? ?? 'container';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Container selected: $elName')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Container selected: $elName')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Container selection failed: $e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Container selection failed: $e')));
     } finally {
       try {
         await windowManager.show();
       } catch (_) {}
     }
   }
-
-  /// Preview children of the selected container element.
-  Future<void> _previewChildren(
-    FlowBuilderProvider provider,
-    DesktopFlowNode node,
-  ) async {
-    final target = node.containerTarget;
-    if (target == null) return;
-
-    final bridge = getIt<PythonBridgeService>();
-
-    // Show loading dialog
-    if (!mounted) return;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
-
-    try {
-      final payload = <String, dynamic>{};
-      if (target.stableId != null) payload['stableId'] = target.stableId;
-      if (target.automationId != null) payload['automationId'] = target.automationId;
-      if (target.className != null) payload['className'] = target.className;
-      if (target.name != null) payload['name'] = target.name;
-      if (target.role != null) payload['role'] = target.role;
-
-      final result = await bridge.sendCommand('preview_children', payload);
-      if (!mounted) return;
-      Navigator.of(context).pop(); // dismiss loading
-
-      final data = result as Map<String, dynamic>? ?? {};
-      final count = data['count'] as int? ?? 0;
-      final items = (data['items'] as List<dynamic>?) ?? [];
-      final suitability = data['containerSuitability'] as String? ?? 'unknown';
-      final autoCorrected = data['autoCorrected'] as bool? ?? false;
-      final error = data['error'] as String?;
-
-      if (!mounted) return;
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: AppColors.surface,
-          title: Row(
-            children: [
-              Icon(
-                _suitabilityIcon(suitability),
-                color: _suitabilityColor(suitability),
-                size: 20,
-              ),
-              const SizedBox(width: 8),
-              Text(
-                'Container Preview',
-                style: const TextStyle(
-                  color: AppColors.textPrimary,
-                  fontSize: 16,
-                ),
-              ),
-            ],
-          ),
-          content: SizedBox(
-            width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Suitability badge
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: _suitabilityColor(suitability).withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    'Type: ${suitability.toUpperCase()}',
-                    style: TextStyle(
-                      color: _suitabilityColor(suitability),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                if (autoCorrected) ...[
-                  const SizedBox(height: 6),
-                  Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: AppColors.warning.withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: const Text(
-                      '⚠ Auto-corrected: selected element was a Pane, '
-                      'using inner list container instead.',
-                      style: TextStyle(
-                        color: AppColors.warning,
-                        fontSize: 10,
-                      ),
-                    ),
-                  ),
-                ],
-                if (error != null) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    error,
-                    style: const TextStyle(
-                      color: AppColors.error,
-                      fontSize: 11,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 10),
-                Text(
-                  '$count children found',
-                  style: const TextStyle(
-                    color: AppColors.textPrimary,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                if (items.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  ...items.take(10).map((item) {
-                    final m = item as Map<String, dynamic>;
-                    final name = m['name'] as String? ?? '';
-                    final cn = m['className'] as String? ?? '';
-                    final role = m['role'] as String? ?? '';
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 4),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.subdirectory_arrow_right,
-                              size: 14, color: AppColors.textMuted),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: Text(
-                              name.isNotEmpty ? name : '($cn / $role)',
-                              style: const TextStyle(
-                                color: AppColors.textSecondary,
-                                fontSize: 11,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
-                  if (count > 10)
-                    Text(
-                      '... and ${count - 10} more',
-                      style: const TextStyle(
-                        color: AppColors.textMuted,
-                        fontSize: 10,
-                        fontStyle: FontStyle.italic,
-                      ),
-                    ),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Close'),
-            ),
-          ],
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      Navigator.of(context).pop(); // dismiss loading
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Preview failed: $e')),
-      );
-    }
-  }
-
-  /// Human-readable UIA control type names.
-  static String _uiaRoleName(String role) {
-    const names = <String, String>{
-      '50000': 'Button',
-      '50001': 'Calendar',
-      '50002': 'CheckBox',
-      '50003': 'ComboBox',
-      '50004': 'Edit',
-      '50005': 'Hyperlink',
-      '50006': 'Image',
-      '50007': 'ListItem',
-      '50008': 'List',
-      '50009': 'Menu',
-      '50010': 'MenuBar',
-      '50011': 'MenuItem',
-      '50012': 'DataGrid',
-      '50013': 'RadioButton',
-      '50014': 'ScrollBar',
-      '50016': 'Slider',
-      '50017': 'Spinner',
-      '50018': 'StatusBar',
-      '50019': 'Tab',
-      '50020': 'Text',
-      '50021': 'ToolBar',
-      '50022': 'ToolTip',
-      '50023': 'Tree',
-      '50024': 'TreeItem',
-      '50025': 'TabItem',
-      '50026': 'Custom',
-      '50027': 'Group',
-      '50028': 'Thumb',
-      '50030': 'DataItem',
-      '50031': 'Document',
-      '50032': 'Window',
-      '50033': 'Pane',
-      '50034': 'Header',
-      '50035': 'HeaderItem',
-      '50036': 'Table',
-      '50037': 'TitleBar',
-      '50038': 'Separator',
-    };
-    return names[role] ?? 'Unknown';
-  }
-
-  static IconData _suitabilityIcon(String suitability) {
-    switch (suitability) {
-      case 'list':
-        return Icons.list;
-      case 'tree':
-        return Icons.account_tree;
-      case 'grid':
-        return Icons.grid_view;
-      case 'tab':
-        return Icons.tab;
-      case 'pane':
-        return Icons.warning_amber;
-      default:
-        return Icons.help_outline;
-    }
-  }
-
-  static Color _suitabilityColor(String suitability) {
-    switch (suitability) {
-      case 'list':
-      case 'tree':
-      case 'grid':
-      case 'tab':
-        return AppColors.success;
-      case 'pane':
-        return AppColors.warning;
-      default:
-        return AppColors.textMuted;
-    }
-  }
-
 
   Widget _buildTargetSection(
     FlowBuilderProvider provider,
@@ -2822,30 +2415,42 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         const SizedBox(height: 10),
 
         // Target mode selector
-        SegmentedButton<UITargetMode>(
-          segments: UITargetMode.values.map((m) {
-            return ButtonSegment(
-              value: m,
-              label: Text(m.displayName, style: const TextStyle(fontSize: 11)),
-            );
-          }).toList(),
-          selected: {mode},
-          onSelectionChanged: (selection) {
-            final newMode = selection.first;
-            node.target = UITargetSelector(mode: newMode);
+        _buildDropdown<UITargetMode>(
+          label: 'Target method',
+          value: mode,
+          items: UITargetMode.values
+              .where(
+                (m) =>
+                    m != UITargetMode.browserDom ||
+                    {
+                      DesktopFlowNodeType.click,
+                      DesktopFlowNodeType.doubleClick,
+                      DesktopFlowNodeType.rightClick,
+                      DesktopFlowNodeType.typeText,
+                      DesktopFlowNodeType.scroll,
+                    }.contains(node.nodeType),
+              )
+              .map(
+                (m) => DropdownMenuItem(value: m, child: Text(m.displayName)),
+              )
+              .toList(),
+          onChanged: (value) {
+            if (value == null) return;
+            node.target = UITargetSelector(mode: value);
             provider.updateNode(node);
           },
-          style: ButtonStyle(
-            foregroundColor: WidgetStateProperty.resolveWith((states) {
-              if (states.contains(WidgetState.selected)) {
-                return AppColors.primary;
-              }
-              return AppColors.textSecondary;
-            }),
-            textStyle: WidgetStateProperty.all(const TextStyle(fontSize: 11)),
-          ),
         ),
-
+        if (mode == UITargetMode.browserDom)
+          BrowserTargetEditor(
+            key: ValueKey('target-${node.id}'),
+            target: target,
+            onChanged: (target) {
+              node.target = target;
+              node.autoDetectInput = false;
+              node.postAction = 'none';
+              provider.updateNode(node);
+            },
+          ),
         const SizedBox(height: 12),
 
         // Mode-specific fields
@@ -3172,51 +2777,350 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
     FlowBuilderProvider provider,
     DesktopFlowNode node,
   ) {
-    return Column(
-      children: [
-        DropdownButtonFormField<String>(
-          value: node.scrollDirection ?? 'down',
-          dropdownColor: AppColors.surfaceElevated,
-          style: const TextStyle(color: AppColors.textPrimary, fontSize: 13),
-          decoration: InputDecoration(
-            labelText: 'Direction',
-            labelStyle: const TextStyle(color: AppColors.textSecondary),
-            filled: true,
-            fillColor: AppColors.surfaceVariant,
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 10,
-            ),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(8),
-              borderSide: const BorderSide(color: AppColors.border),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(8),
-              borderSide: const BorderSide(color: AppColors.border),
+    final path = node.scrollPath;
+    final distanceMode = node.scrollMode == 'distance';
+    final boundWindow =
+        path?.targetBinding?['processName'] ??
+        path?.targetBinding?['windowClass'] ??
+        'selected window';
+    final mode = node.target?.mode == UITargetMode.browserDom
+        ? 'browser'
+        : path != null || node.target == null
+        ? 'points'
+        : 'saved';
+
+    Widget buildTargetScope() => _buildDropdown<String>(
+      label: 'Run scroll in',
+      value: node.scrollTargetScope,
+      items: const [
+        DropdownMenuItem(
+          value: 'screen',
+          child: Text('App under the marked point'),
+        ),
+        DropdownMenuItem(value: 'recordedApp', child: Text('Recorded window')),
+      ],
+      onChanged: (value) {
+        if (value == null) return;
+        node.scrollTargetScope = value;
+        provider.updateNode(node);
+      },
+    );
+
+    Widget buildDistanceSource() => _buildDropdown<String>(
+      label: 'Distance source',
+      value: node.scrollDistanceSource,
+      items: [
+        const DropdownMenuItem(
+          value: 'custom',
+          child: Text('Enter a distance'),
+        ),
+        if (mode == 'points')
+          DropdownMenuItem(
+            value: 'arrow',
+            child: Text(
+              path == null
+                  ? 'Use marker length'
+                  : 'Use marker length (${path.distance.toStringAsFixed(0)} px)',
             ),
           ),
-          items: const [
-            DropdownMenuItem(value: 'up', child: Text('Up')),
-            DropdownMenuItem(value: 'down', child: Text('Down')),
+      ],
+      onChanged: (value) {
+        if (value == null || value == node.scrollDistanceSource) return;
+        if (value == 'custom' && node.scrollDistanceSource != 'custom') {
+          node.scrollDistance = node.effectiveScrollDistance;
+        }
+        node.scrollDistanceSource = value;
+        provider.updateNode(node);
+      },
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildDropdown<String>(
+          label: 'Scroll target',
+          value: mode,
+          items: [
+            const DropdownMenuItem(
+              value: 'points',
+              child: Text('Start & End on screen'),
+            ),
+            const DropdownMenuItem(
+              value: 'browser',
+              child: Text('Browser DOM'),
+            ),
+            if (mode == 'saved')
+              const DropdownMenuItem(
+                value: 'saved',
+                child: Text('Previously saved target'),
+              ),
           ],
-          onChanged: (val) {
-            node.scrollDirection = val ?? 'down';
+          onChanged: (value) {
+            if (value == null || value == mode) return;
+            node.scrollPath = null;
+            node.target = value == 'browser'
+                ? UITargetSelector(mode: UITargetMode.browserDom)
+                : null;
             provider.updateNode(node);
           },
         ),
-        const SizedBox(height: 8),
-        _configField(
-          'Amount (scroll clicks)',
-          (node.scrollAmount ?? 3).toString(),
-          (val) {
-            node.scrollAmount = int.tryParse(val) ?? 3;
+        if (mode == 'browser') ...[
+          BrowserTargetEditor(
+            key: ValueKey('scroll-target-${node.id}'),
+            target: node.target,
+            onChanged: (target) {
+              node.scrollPath = null;
+              node.target = target;
+              provider.updateNode(node);
+            },
+          ),
+        ] else ...[
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              icon: const Icon(Icons.open_with, size: 16),
+              label: Text(
+                path == null
+                    ? 'Choose scroll point and direction'
+                    : 'Adjust scroll point and direction',
+              ),
+              onPressed: () => _pickScrollOnScreen(provider, node),
+            ),
+          ),
+          if (path != null) ...[
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      path.isValid
+                          ? 'Scroll ${path.direction} at the marked point.'
+                          : 'Move the markers apart to set direction.',
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Reverse direction',
+                    icon: const Icon(Icons.swap_vert, size: 18),
+                    onPressed: !path.isValid
+                        ? null
+                        : () {
+                            node.scrollPath = path.reversed;
+                            node.scrollDirection = node.scrollPath!.direction;
+                            provider.updateNode(node);
+                          },
+                  ),
+                  IconButton(
+                    tooltip: 'Clear scroll point',
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: () {
+                      node.scrollPath = null;
+                      node.target = null;
+                      provider.updateNode(node);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+        const SizedBox(height: 10),
+        _buildDropdown<String>(
+          label: 'Scroll amount',
+          value: node.scrollMode,
+          items: [
+            DropdownMenuItem(
+              value: 'distance',
+              child: Text(
+                mode == 'browser'
+                    ? 'Distance (CSS pixels)'
+                    : 'Approximate distance',
+              ),
+            ),
+            DropdownMenuItem(
+              value: 'wheel',
+              child: Text(
+                mode == 'browser' ? 'Steps (120 CSS px)' : 'Wheel notches',
+              ),
+            ),
+          ],
+          onChanged: (value) {
+            if (value == null) return;
+            node.scrollMode = value;
             provider.updateNode(node);
           },
-          isNumber: true,
+        ),
+        if (mode != 'points')
+          _buildDropdown<String>(
+            label: 'Direction',
+            value: node.scrollDirection ?? 'down',
+            items: const [
+              DropdownMenuItem(value: 'up', child: Text('Up')),
+              DropdownMenuItem(value: 'down', child: Text('Down')),
+              DropdownMenuItem(value: 'left', child: Text('Left')),
+              DropdownMenuItem(value: 'right', child: Text('Right')),
+            ],
+            onChanged: (value) {
+              node.scrollDirection = value ?? 'down';
+              provider.updateNode(node);
+            },
+          ),
+        if (!distanceMode) ...[
+          _configField(
+            mode == 'browser'
+                ? 'Amount (1–20 steps)'
+                : 'Amount (1–20 wheel notches)',
+            (node.scrollAmount ?? 3).toString(),
+            (value) {
+              node.scrollAmount = int.tryParse(value) ?? 0;
+              provider.updateNode(node);
+            },
+            isNumber: true,
+          ),
+          if ((node.scrollAmount ?? 3) < 1 || (node.scrollAmount ?? 3) > 20)
+            const Text(
+              'Enter a whole number from 1 to 20.',
+              style: TextStyle(color: AppColors.error, fontSize: 11),
+            ),
+        ] else ...[
+          _configField(
+            mode == 'browser'
+                ? 'Distance (CSS px)'
+                : 'Approx. screen distance (px)',
+            node.effectiveScrollDistance.toStringAsFixed(0),
+            (value) {
+              node.scrollDistance = double.tryParse(value) ?? 0;
+              node.scrollDistanceSource = 'custom';
+              provider.updateNode(node);
+            },
+            isNumber: true,
+          ),
+          if (!node.effectiveScrollDistance.isFinite ||
+              node.effectiveScrollDistance < 1 ||
+              node.effectiveScrollDistance > 100000)
+            const Text(
+              'Enter a distance from 1 to 100000 pixels.',
+              style: TextStyle(color: AppColors.error, fontSize: 11),
+            ),
+        ],
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            icon: const Icon(Icons.play_arrow, size: 16),
+            label: const Text('Test Scroll once'),
+            onPressed: provider.isExecuting || _testingScroll
+                ? null
+                : () => _testScrollOnScreen(provider, node),
+          ),
+        ),
+        if (_scrollTestResults[node.id] != null) ...[
+          const SizedBox(height: 8),
+          SelectableText(
+            'Last test: ${_scrollTestResults[node.id]}',
+            style: const TextStyle(
+              color: AppColors.textSecondary,
+              fontSize: 12,
+            ),
+          ),
+        ],
+        Theme(
+          data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+          child: ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            childrenPadding: const EdgeInsets.only(
+              left: 8,
+              right: 8,
+              bottom: 8,
+            ),
+            title: const Text('Advanced'),
+            children: [
+              if (mode == 'points') buildTargetScope(),
+              if (distanceMode && mode == 'points') buildDistanceSource(),
+              if (distanceMode)
+                Text(
+                  mode == 'browser'
+                      ? 'Browser travel is measured in CSS pixels.'
+                      : 'Native distance must be measured to pass. Use Wheel notches for input-only scrolling.',
+                  style: const TextStyle(
+                    color: AppColors.textMuted,
+                    fontSize: 11,
+                  ),
+                ),
+              if (mode == 'saved')
+                Text(
+                  'Saved target: ${node.target!.summary}',
+                  style: const TextStyle(
+                    color: AppColors.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
+              if (mode == 'points' && node.scrollTargetScope == 'recordedApp')
+                Text(
+                  path?.targetBinding != null
+                      ? 'Recorded window: $boundWindow'
+                      : 'Choose the points again to save a window.',
+                  style: const TextStyle(
+                    color: AppColors.textMuted,
+                    fontSize: 11,
+                  ),
+                ),
+            ],
+          ),
         ),
       ],
     );
+  }
+
+  Future<void> _testScrollOnScreen(
+    FlowBuilderProvider provider,
+    DesktopFlowNode node,
+  ) async {
+    if (_testingScroll || provider.isExecuting) return;
+    setState(() => _testingScroll = true);
+    try {
+      final message = await provider.testScroll(node);
+      if (mounted) setState(() => _scrollTestResults[node.id] = message);
+    } catch (error) {
+      if (mounted) {
+        setState(() => _scrollTestResults[node.id] = 'Failed: $error');
+      }
+    } finally {
+      if (mounted) setState(() => _testingScroll = false);
+    }
+  }
+
+  Future<void> _pickScrollOnScreen(
+    FlowBuilderProvider provider,
+    DesktopFlowNode node,
+  ) async {
+    try {
+      await windowManager.hide();
+    } catch (_) {}
+    try {
+      final path = await provider.selectScrollPoints(
+        initialPath: node.scrollPath,
+        bindTarget: node.scrollTargetScope == 'recordedApp',
+      );
+      if (path == null || !mounted) return;
+      node.scrollPath = path;
+      node.scrollDirection = path.direction;
+      node.target = null;
+      provider.updateNode(node);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Scroll pick failed: $e')));
+    } finally {
+      try {
+        await windowManager.show();
+        await windowManager.focus();
+      } catch (_) {}
+    }
   }
 
   // ═══════════════════════════════════════════════════════
@@ -3227,7 +3131,8 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
     FlowBuilderProvider provider,
     DesktopFlowNode node,
   ) {
-    final hasEndpoints = node.swipeStartX != null &&
+    final hasEndpoints =
+        node.swipeStartX != null &&
         node.swipeStartY != null &&
         node.swipeEndX != null &&
         node.swipeEndY != null;
@@ -3389,15 +3294,12 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
         // ── Duration (always shown) ──
         const SizedBox(height: 8),
-        _configField(
-          'Duration (ms)',
-          (node.swipeDuration ?? 350).toString(),
-          (val) {
-            node.swipeDuration = int.tryParse(val) ?? 350;
-            provider.updateNode(node);
-          },
-          isNumber: true,
-        ),
+        _configField('Duration (ms)', (node.swipeDuration ?? 350).toString(), (
+          val,
+        ) {
+          node.swipeDuration = int.tryParse(val) ?? 350;
+          provider.updateNode(node);
+        }, isNumber: true),
       ],
     );
   }
@@ -3422,9 +3324,9 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
       provider.updateNode(node);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Swipe pick failed: $e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Swipe pick failed: $e')));
     } finally {
       try {
         await windowManager.show();
@@ -3497,8 +3399,8 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         role: el['role'] as String?,
         automationId: el['automationId'] as String?,
         className: el['className'] as String?,
-        hintX: bbX + bbW / 2,   // center X
-        hintY: bbY + bbH / 2,   // center Y
+        hintX: bbX + bbW / 2, // center X
+        hintY: bbY + bbH / 2, // center Y
         hintWidth: bbW,
         hintHeight: bbH,
         hintValue: el['value'] as String?,
@@ -3506,15 +3408,16 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
       provider.updateNode(node);
 
       if (!mounted) return;
-      final elName = el['name'] as String? ?? el['role'] as String? ?? 'element';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Selected: $elName')),
-      );
+      final elName =
+          el['name'] as String? ?? el['role'] as String? ?? 'element';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Selected: $elName')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Element selection failed: $e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Element selection failed: $e')));
     } finally {
       try {
         await windowManager.show();
@@ -3681,28 +3584,32 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
                     letterSpacing: 1.2,
                   ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 12),
                 if (provider.lastResult != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: provider.lastResult!.success
-                          ? AppColors.success.withValues(alpha: 0.15)
-                          : AppColors.error.withValues(alpha: 0.15),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      provider.lastResult!.success
-                          ? '✓ Completed (${provider.lastResult!.elapsed.inMilliseconds}ms)'
-                          : '✗ Failed: ${provider.lastResult!.errorMessage}',
-                      style: TextStyle(
+                  Flexible(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
                         color: provider.lastResult!.success
-                            ? AppColors.success
-                            : AppColors.error,
-                        fontSize: 11,
+                            ? AppColors.success.withValues(alpha: 0.15)
+                            : AppColors.error.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        provider.lastResult!.success
+                            ? '✓ Completed (${provider.lastResult!.elapsed.inMilliseconds}ms)'
+                            : '✗ Failed: ${provider.lastResult!.errorMessage}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: provider.lastResult!.success
+                              ? AppColors.success
+                              : AppColors.error,
+                          fontSize: 11,
+                        ),
                       ),
                     ),
                   ),
@@ -3915,6 +3822,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
       padding: const EdgeInsets.only(bottom: 10),
       child: DropdownButtonFormField<T>(
         value: value,
+        isExpanded: true,
         dropdownColor: AppColors.surfaceElevated,
         style: const TextStyle(color: AppColors.textPrimary, fontSize: 13),
         decoration: _inputDecoration(label: label),
@@ -4152,11 +4060,13 @@ class _PaletteItem extends StatelessWidget {
               children: [
                 Icon(_icon, size: 16, color: _color),
                 const SizedBox(width: 10),
-                Text(
-                  type.displayName,
-                  style: const TextStyle(
-                    color: AppColors.textSecondary,
-                    fontSize: 13,
+                Expanded(
+                  child: Text(
+                    type.displayName,
+                    style: const TextStyle(
+                      color: AppColors.textSecondary,
+                      fontSize: 13,
+                    ),
                   ),
                 ),
               ],
@@ -4512,10 +4422,7 @@ class _EdgePainter extends CustomPainter {
         fromNode.x + portOffsetX,
         fromNode.y + nodeHeight + 14,
       );
-      final to = Offset(
-        toNode.x + nodeWidth / 2,
-        toNode.y,
-      );
+      final to = Offset(toNode.x + nodeWidth / 2, toNode.y);
 
       // Color by label
       Color edgeColor;
@@ -4671,30 +4578,32 @@ class _PortDot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: isInput ? 'Drop here to connect' : 'Drag to connect',
-      child: MouseRegion(
-        cursor: SystemMouseCursors.grab,
-        child: Container(
-          width: 14,
-          height: 14,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: color.withValues(alpha: 0.2),
-            border: Border.all(color: color, width: 2),
-            boxShadow: pulsing
-                ? [
-                    BoxShadow(
-                      color: color.withValues(alpha: 0.4),
-                      blurRadius: 8,
-                      spreadRadius: 2,
-                    ),
-                  ]
-                : null,
-          ),
+    final dot = MouseRegion(
+      cursor: SystemMouseCursors.grab,
+      child: Container(
+        width: 14,
+        height: 14,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: color.withValues(alpha: 0.2),
+          border: Border.all(color: color, width: 2),
+          boxShadow: pulsing
+              ? [
+                  BoxShadow(
+                    color: color.withValues(alpha: 0.4),
+                    blurRadius: 8,
+                    spreadRadius: 2,
+                  ),
+                ]
+              : null,
         ),
       ),
     );
+    // Output ports already have a label-specific tooltip. Nesting another
+    // overlay anchor here adds duplicate semantics and duplicate hover text.
+    return isInput
+        ? FlowTooltip(message: 'Drop here to connect', child: dot)
+        : dot;
   }
 }
 
@@ -4810,11 +4719,12 @@ class _UnlockPasswordFieldState extends State<_UnlockPasswordField> {
       if (mounted) {
         messenger.showSnackBar(
           SnackBar(
-            content: Text(ok
-                ? 'Password saved securely and provisioned for pre-login unlock'
-                : 'Password saved locally, but pre-login unlock sync failed. Ensure the Autonion Unlock service is running.'),
-            backgroundColor:
-                ok ? null : AppColors.warning,
+            content: Text(
+              ok
+                  ? 'Password saved securely and provisioned for pre-login unlock'
+                  : 'Password saved locally, but pre-login unlock sync failed. Ensure the Autonion Unlock service is running.',
+            ),
+            backgroundColor: ok ? null : AppColors.warning,
           ),
         );
       }
@@ -4853,8 +4763,10 @@ class _UnlockPasswordFieldState extends State<_UnlockPasswordField> {
             ),
             filled: true,
             fillColor: AppColors.background,
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 10,
+            ),
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(8),
               borderSide: const BorderSide(color: AppColors.border),
@@ -4865,8 +4777,10 @@ class _UnlockPasswordFieldState extends State<_UnlockPasswordField> {
             ),
             focusedBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(8),
-              borderSide:
-                  const BorderSide(color: Color(0xFF8b5cf6), width: 1.5),
+              borderSide: const BorderSide(
+                color: Color(0xFF8b5cf6),
+                width: 1.5,
+              ),
             ),
             suffixIcon: IconButton(
               icon: Icon(
@@ -4918,9 +4832,7 @@ class _UnlockPasswordFieldState extends State<_UnlockPasswordField> {
                     );
                   }
                 },
-                style: TextButton.styleFrom(
-                  foregroundColor: AppColors.error,
-                ),
+                style: TextButton.styleFrom(foregroundColor: AppColors.error),
                 child: const Text('Clear'),
               ),
             ],

@@ -103,11 +103,16 @@ install(DIRECTORY "${NATIVE_ASSETS_DIR}"
    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
    COMPONENT Runtime)
 
-# Fully re-copy the assets directory on each build to avoid having stale files
-# from a previous install.
+# A running Debug engine can retain a handle to this asset directory across
+# hot restarts. Deleting the directory during a second build invalidates that
+# handle even after the files are copied back, causing AssetManifest.bin errors.
+# Update Debug assets in place. Release/Profile bundles still get a clean copy;
+# unused Debug assets can be removed by flutter clean after stopping the app.
 set(FLUTTER_ASSET_DIR_NAME "flutter_assets")
 install(CODE "
-  file(REMOVE_RECURSE \"${INSTALL_BUNDLE_DATA_DIR}/${FLUTTER_ASSET_DIR_NAME}\")
+  if(NOT CMAKE_INSTALL_CONFIG_NAME STREQUAL \"Debug\")
+    file(REMOVE_RECURSE \"${INSTALL_BUNDLE_DATA_DIR}/${FLUTTER_ASSET_DIR_NAME}\")
+  endif()
   " COMPONENT Runtime)
 install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
   DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" COMPONENT Runtime)

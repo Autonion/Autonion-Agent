@@ -110,7 +110,11 @@ class PythonBridgeService {
     }
 
     final timeout =
-        (action == 'select_screen_region' || action == 'select_ui_element')
+        (action == 'select_screen_region' ||
+            action == 'select_ui_element' ||
+            action == 'select_scroll_points' ||
+            action == 'select_swipe_points' ||
+            action == 'select_click_point')
         ? const Duration(minutes: 5)
         : commandTimeout;
 

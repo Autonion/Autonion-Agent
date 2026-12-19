@@ -8,6 +8,7 @@ import '../../features/desktop_automation/services/flow_execution_service.dart';
 import '../../features/desktop_automation/services/python_bridge_service.dart';
 import '../../features/system/services/window_manager_service.dart';
 import '../theme/app_colors.dart';
+import 'flow_overlay_body.dart';
 
 /// Switches the Autonion window between its normal full-size app shell and
 /// a compact always-on-top overlay while a flow is executing.
@@ -16,9 +17,9 @@ import '../theme/app_colors.dart';
 /// button. It stays above other windows and hides the title bar while compact
 /// so the overlay is close to the requested size.
 ///
-/// Transitions are serialized via a [Completer] so that a rapid
-/// enter→restore sequence (e.g. a flow that completes in <100ms) cannot
-/// corrupt window state. A minimum display time of [_minOverlayDuration]
+/// Execution awaits preparation and restoration. Transitions are serialized so
+/// a previous restore cannot steal focus from a subsequent run.
+/// A minimum display time of [_minOverlayDuration]
 /// ensures the overlay is always visible long enough for the user to see
 /// and interact with the stop button.
 class FlowRunOverlay extends StatefulWidget {
@@ -53,55 +54,39 @@ class _FlowRunOverlayState extends State<FlowRunOverlay> {
   /// When overlay mode was entered. Used to enforce [_minOverlayDuration].
   DateTime? _overlayEnteredAt;
 
-  /// Serializes enter/restore transitions so they never overlap.
-  /// When non-null, a transition is in progress — callers must await
-  /// the future before starting a new one.
-  Completer<void>? _transitionLock;
+  Future<void> _windowTransition = Future<void>.value();
 
   @override
   void initState() {
     super.initState();
     _execution = getIt<FlowExecutionService>();
     _bridge = getIt<PythonBridgeService>();
-    _execution.addListener(_onExecutionChanged);
-    unawaited(_syncWindowMode());
+    _execution.registerWindowLifecycle(
+      owner: this,
+      prepare: () => _serializeTransition(_enterOverlayMode),
+      restore: () => _serializeTransition(_restoreWindow),
+    );
   }
 
   @override
   void dispose() {
-    _execution.removeListener(_onExecutionChanged);
-    if (_overlayMode) unawaited(_restoreWindow());
+    _execution.unregisterWindowLifecycle(this);
+    unawaited(_serializeTransition(_restoreWindow));
     super.dispose();
   }
 
-  /// Listener callback — schedules a sync but never awaits it inline
-  /// (ChangeNotifier listeners must be synchronous).
-  void _onExecutionChanged() {
-    unawaited(_syncWindowMode());
-  }
-
-  /// Determines whether we need to enter or leave overlay mode and
-  /// serializes the transition through [_transitionLock].
-  Future<void> _syncWindowMode() async {
-    // Wait for any in-progress transition to finish first
-    if (_transitionLock != null) {
-      await _transitionLock!.future;
-    }
-
-    if (!mounted) return;
-
-    if (_execution.isRunning && !_overlayMode) {
-      await _enterOverlayMode();
-    } else if (!_execution.isRunning && _overlayMode) {
-      await _restoreWindow();
-    } else if (mounted) {
-      setState(() {});
-    }
+  Future<void> _serializeTransition(Future<void> Function() transition) {
+    final next = _windowTransition.then((_) => transition());
+    // Preserve the error for the awaiting executor while keeping the queue
+    // usable for restoration after a failed preparation.
+    _windowTransition = next.catchError((Object _) {});
+    return next;
   }
 
   Future<void> _enterOverlayMode() async {
-    final lock = Completer<void>();
-    _transitionLock = lock;
+    if (!mounted) throw StateError('Execution window is no longer available.');
+    if (_overlayMode) return;
+    Tooltip.dismissAllToolTips();
 
     try {
       await _captureForegroundHwnd();
@@ -124,7 +109,16 @@ class _FlowRunOverlayState extends State<FlowRunOverlay> {
       // Hide the window FIRST to avoid flashing the full-size window
       // while we resize and reconfigure it.
       await windowManager.hide();
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      _overlayMode = true;
+      setState(() {});
+      // Render the compact body before shrinking the native window. This also
+      // prevents the full NavigationRail being laid out inside a 56px window.
+      // Tray/minimized windows can suspend frame production. The running
+      // state still selects the compact body on their first resumed frame.
+      await WidgetsBinding.instance.endOfFrame.timeout(
+        const Duration(milliseconds: 250),
+        onTimeout: () {},
+      );
 
       if (_savedMaximized) {
         await windowManager.unmaximize();
@@ -160,19 +154,12 @@ class _FlowRunOverlayState extends State<FlowRunOverlay> {
 
       // 6. Show the compact overlay without taking focus
       await windowManager.show(inactive: true);
-      _overlayMode = true;
       _overlayEnteredAt = DateTime.now();
 
       // 7. Return focus to the target app
       await _restoreForegroundWindow();
     } finally {
-      lock.complete();
-      _transitionLock = null;
-      if (mounted) {
-        setState(() {});
-        // Re-check in case the flow finished during our transition
-        unawaited(Future<void>.delayed(Duration.zero, _syncWindowMode));
-      }
+      if (mounted) setState(() {});
     }
   }
 
@@ -214,12 +201,8 @@ class _FlowRunOverlayState extends State<FlowRunOverlay> {
       }
     }
 
-    // If we're no longer in overlay mode (e.g. dispose already restored),
-    // or another transition snuck in, bail out.
+    // Disposal and execution cleanup can both request restoration.
     if (!_overlayMode) return;
-
-    final lock = Completer<void>();
-    _transitionLock = lock;
 
     try {
       // Capture whatever window the user is working in right now
@@ -292,8 +275,6 @@ class _FlowRunOverlayState extends State<FlowRunOverlay> {
       _savedBounds = null;
       _overlayEnteredAt = null;
     } finally {
-      lock.complete();
-      _transitionLock = null;
       if (mounted) setState(() {});
     }
   }
@@ -303,10 +284,11 @@ class _FlowRunOverlayState extends State<FlowRunOverlay> {
     return AnimatedBuilder(
       animation: _execution,
       builder: (context, _) {
-        if (_execution.isRunning || _overlayMode) {
-          return _FlowOverlayBar();
-        }
-        return widget.child;
+        return FlowOverlayBody(
+          compact: _execution.isRunning || _overlayMode,
+          overlay: _FlowOverlayBar(),
+          child: widget.child,
+        );
       },
     );
   }

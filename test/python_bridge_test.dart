@@ -4,6 +4,16 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:autonion_cross_device/core/services/logging_service.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/python_bridge_service.dart';
+import 'package:autonion_cross_device/features/desktop_automation/models/desktop_flow_models.dart';
+import 'package:autonion_cross_device/features/desktop_automation/models/desktop_action.dart';
+import 'package:autonion_cross_device/features/desktop_automation/providers/flow_builder_provider.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/accessibility_tree_service.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/flow_execution_service.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/flow_storage_service.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/input_simulation_service.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/secure_credential_service.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/unlock_admin_service.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/unlock_service_pipe.dart';
 
 class FakeAgentProcess implements Process {
   final input = StreamController<List<int>>();
@@ -63,6 +73,156 @@ Future<void> until(bool Function() predicate) async {
 }
 
 void main() {
+  test(
+    'native distance and measured result cross the actual input bridge',
+    () async {
+      final process = FakeAgentProcess();
+      final log = LoggingService();
+      final bridge = PythonBridgeService(
+        log: log,
+        processFactory: () async => process,
+      );
+      await bridge.init();
+      try {
+        final action = DesktopAction.fromJson(
+          const DesktopAction(
+            type: 'scroll',
+            x: -400,
+            y: 350,
+            coordinateSpace: 'screen',
+            direction: 'down',
+            scrollDistancePx: 900,
+            scrollTarget: {
+              'hwnd': 1234,
+              'processId': 42,
+              'point': {'xRatio': 0.5, 'yRatio': 0.4},
+            },
+          ).toJson(),
+        );
+        final pending = InputSimulationService(
+          log: log,
+          bridge: bridge,
+        ).execute(action);
+        await until(() => process.commands.last['action'] == 'execute_action');
+        final payload = process.commands.last['payload'] as Map;
+        expect(payload['scrollDistancePx'], 900);
+        expect(payload['amount'], isNull);
+        expect(payload['coordinateSpace'], 'screen');
+        expect(payload['scrollTarget'], action.scrollTarget);
+        process.reply(process.commands.last['id'], {
+          'status': 'verified',
+          'verified': true,
+          'requestedPx': 900,
+          'movedPx': 899,
+          'measurement': 'visual_translation',
+        });
+        expect((await pending)['movedPx'], 899);
+      } finally {
+        await bridge.stop();
+        await process.dispose();
+      }
+    },
+  );
+  test(
+    'Scroll picker sends saved points through the bridge and handles selection/cancel',
+    () async {
+      final process = FakeAgentProcess();
+      final log = LoggingService();
+      final bridge = PythonBridgeService(
+        log: log,
+        processFactory: () async => process,
+      );
+      final a11y = AccessibilityTreeService(log: log, bridge: bridge);
+      final credentials = SecureCredentialService(log: log);
+      final pipe = UnlockServicePipe(log: log);
+      final provider = FlowBuilderProvider(
+        storage: FlowStorageService(log: log),
+        execution: FlowExecutionService(
+          input: InputSimulationService(log: log, bridge: bridge),
+          a11y: a11y,
+          bridge: bridge,
+          log: log,
+          credentials: credentials,
+        ),
+        a11y: a11y,
+        bridge: bridge,
+        log: log,
+        credentials: credentials,
+        pipe: pipe,
+        adminService: UnlockAdminService(pipe: pipe, log: log),
+      );
+      await bridge.init();
+      try {
+        const original = ScrollPath(
+          startX: -600,
+          startY: 100,
+          endX: -300,
+          endY: 600,
+          targetBinding: {
+            'hwnd': 1234,
+            'processId': 42,
+            'point': {'xRatio': 0.5, 'yRatio': 0.4},
+          },
+        );
+        var pending = provider.selectScrollPoints(initialPath: original);
+        await until(
+          () => process.commands.last['action'] == 'select_scroll_points',
+        );
+        expect(process.commands.last['payload'], {
+          'initialPoints': original.toJson(),
+        });
+        process.reply(process.commands.last['id'], {
+          'cancelled': false,
+          ...original.reversed.toJson(),
+        });
+        final selected = await pending;
+        expect(selected!.direction, 'up');
+        expect(selected.toJson(), original.reversed.toJson());
+        final previousId = process.commands.last['id'];
+        pending = provider.selectScrollPoints(
+          initialPath: selected,
+          bindTarget: false,
+        );
+        await until(() => process.commands.last['id'] != previousId);
+        expect(process.commands.last['payload']['bindTarget'], isFalse);
+        process.reply(process.commands.last['id'], {'cancelled': true});
+        expect(await pending, isNull);
+        expect(selected.toJson(), original.reversed.toJson());
+      } finally {
+        provider.dispose();
+        await bridge.stop();
+        await process.dispose();
+      }
+    },
+  );
+
+  test('point pickers stay alive beyond the normal command timeout', () async {
+    final process = FakeAgentProcess();
+    final bridge = PythonBridgeService(
+      log: LoggingService(),
+      commandTimeout: const Duration(milliseconds: 50),
+      processFactory: () async => process,
+    );
+    await bridge.init();
+    try {
+      for (final action in [
+        'select_scroll_points',
+        'select_swipe_points',
+        'select_click_point',
+      ]) {
+        final pending = bridge.sendCommand(action);
+        await until(() => process.commands.last['action'] == action);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(process.killed, isFalse);
+        process.reply(process.commands.last['id'], {'cancelled': true});
+        expect(await pending, {'cancelled': true});
+      }
+    } finally {
+      await bridge.stop();
+      await process.dispose();
+    }
+  });
+
   test(
     'concurrent initialization waits on one process and a completed handshake',
     () async {

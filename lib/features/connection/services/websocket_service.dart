@@ -22,6 +22,10 @@ class ConnectedClient {
   String? _deviceId;
   String? _deviceName;
   int _failedPinAttempts = 0;
+  String? extensionId;
+  String? extensionName;
+  int? extensionProtocolVersion;
+  String? extensionVersion;
 
   ConnectedClient({
     required this.socket,
@@ -112,6 +116,8 @@ class WebSocketService extends ChangeNotifier {
   int get authenticatedClientsCount =>
       _sessions.where((s) => s.isAuthenticated && !s.isExtension).length;
   bool get hasExtensionClient => _extensionConnected;
+  List<ConnectedClient> get extensionSessions =>
+      _sessions.where((session) => session.isExtension).toList();
   int? get activePort => _server?.port;
   bool get isRunning => _server != null;
 
@@ -383,13 +389,33 @@ class WebSocketService extends ChangeNotifier {
             // 2. Loopback-only browser extension auto-detection
             if (session.isLoopback &&
                 data['source'] == 'extension' &&
-                !_extensionConnected) {
+                !session.isExtension) {
               session.markAsExtension();
               _extensionConnected = true;
-              _extensionClient = webSocket;
+              _extensionClient ??= webSocket;
               _extensionConnectionController.add(true);
               _log(
                 'Extension client verified on loopback ($remoteIp) and tracked',
+              );
+              notifyListeners();
+            }
+            if (session.isExtension && type == 'extension_hello') {
+              session.extensionId = data['browserId'] as String?;
+              session.extensionName =
+                  data['browserName'] as String? ?? 'Browser';
+              final protocolVersion = data['flowBrowserProtocolVersion'];
+              session.extensionProtocolVersion =
+                  protocolVersion is num &&
+                      protocolVersion.isFinite &&
+                      protocolVersion == protocolVersion.roundToDouble()
+                  ? protocolVersion.toInt()
+                  : null;
+              session.extensionVersion = data['extensionVersion'] as String?;
+              _log(
+                'Browser extension registered: ${session.extensionName} '
+                '(extension ${session.extensionVersion ?? 'unknown'}, '
+                'Flow Browser protocol '
+                '${session.extensionProtocolVersion ?? 'unknown'})',
               );
               notifyListeners();
             }
@@ -427,9 +453,10 @@ class WebSocketService extends ChangeNotifier {
 
   void _onClientDisconnected(WebSocketChannel client) {
     if (_extensionConnected && identical(client, _extensionClient)) {
-      _extensionConnected = false;
-      _extensionClient = null;
-      _extensionConnectionController.add(false);
+      final remaining = extensionSessions;
+      _extensionConnected = remaining.isNotEmpty;
+      _extensionClient = remaining.isEmpty ? null : remaining.first.socket;
+      _extensionConnectionController.add(_extensionConnected);
       _log('Extension client disconnected');
     }
     _log('Client disconnected. Remaining sockets: ${_sessions.length}');

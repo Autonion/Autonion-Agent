@@ -304,7 +304,7 @@ class FlowStorageService {
       _log.info(
         'FlowStorage',
         'Created flow "$flowName" from ${actionHistory.length} AI actions '
-        '(${mergedActions.length} after merge → $actionIndex flow nodes)',
+            '(${mergedActions.length} after merge → $actionIndex flow nodes)',
       );
       return flow;
     } catch (e) {
@@ -401,8 +401,12 @@ class FlowStorageService {
           label: thought ?? 'Scroll',
           x: x,
           y: y,
+          target: _targetFromAction(actionMap),
           scrollDirection: actionMap['direction']?.toString() ?? 'down',
-          scrollAmount: _asInt(actionMap['amount']) ?? 3,
+          // Recorded desktop actions use 120 wheel units per click.
+          scrollAmount: ((_asInt(actionMap['amount']) ?? 600).abs() / 120)
+              .round()
+              .clamp(1, 20),
           settleDelayMs: settleDelayMs,
         );
       case 'hotkey':
@@ -563,8 +567,7 @@ class FlowStorageService {
     for (final entry in raw) {
       final actionMap = entry['action'] as Map<String, dynamic>?;
       if (actionMap == null) continue;
-      final type =
-          (actionMap['type'] ?? actionMap['action'])?.toString() ?? '';
+      final type = (actionMap['type'] ?? actionMap['action'])?.toString() ?? '';
       if (type.isEmpty) continue;
       // Skip rejected actions — they never actually executed.
       final result = entry['result'];
@@ -578,8 +581,7 @@ class FlowStorageService {
     while (i < actionable.length) {
       final entry = actionable[i];
       final actionMap = entry['action'] as Map<String, dynamic>;
-      final type =
-          (actionMap['type'] ?? actionMap['action'])?.toString() ?? '';
+      final type = (actionMap['type'] ?? actionMap['action'])?.toString() ?? '';
 
       // ── Pattern 1: App Launch ──
       // hotkey(['win']) → type(appName) → hotkey(['enter'])
@@ -635,10 +637,7 @@ class FlowStorageService {
               'FlowStorage',
               'Merging Type+Hotkey($postKey) into typeText with postAction',
             );
-            merged.add({
-              'thought': entry['thought'],
-              'action': mergedAction,
-            });
+            merged.add({'thought': entry['thought'], 'action': mergedAction});
             i += 2; // Skip both entries
             continue;
           }
