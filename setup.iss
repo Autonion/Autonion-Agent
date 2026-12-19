@@ -1,6 +1,6 @@
 [Setup]
 AppName=Autonion Agent
-AppVersion=2.0.6
+AppVersion=2.1.0
 DefaultDirName={autopf}\Autonion Agent
 DefaultGroupName=Autonion
 OutputBaseFilename=Autonion Agent
@@ -81,5 +81,3 @@ begin
     end;
   end;
 end;
-
-

@@ -13,10 +13,10 @@ class AppConfig {
 
   // ── App Info ─────────────────────────────────────────────
   static const String appName = 'Autonion Agent';
-  static const String appVersion = '2.0.6';
+  static const String appVersion = '2.1.0';
 
   /// Minimum Android Companion version required for full compatibility.
-  static const String minRequiredCompanionVersion = '1.1.0';
+  static const String minRequiredCompanionVersion = '1.1.6';
 
   /// Compare two semver strings. Returns:
   ///  -1 if a < b, 0 if a == b, 1 if a > b
