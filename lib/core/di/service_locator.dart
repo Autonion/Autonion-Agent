@@ -10,6 +10,7 @@ import '../../features/connection/providers/connection_provider.dart';
 import '../../features/connection/services/device_info_service.dart';
 import '../../features/connection/services/discovery_service.dart';
 import '../../features/connection/services/paired_device_service.dart';
+import '../../features/connection/services/agent_identity.dart';
 import '../../features/connection/services/websocket_service.dart';
 import '../../features/desktop_automation/providers/desktop_automation_provider.dart';
 import '../../features/desktop_automation/services/accessibility_tree_service.dart';
@@ -53,14 +54,21 @@ Future<void> setupServiceLocator() async {
                 deviceId: deviceInfo.deviceId,
                 deviceName: deviceInfo.deviceName,
                 companions: devices
-                    .map((d) => {'id': d.id, 'secret': d.secret})
+                    .map(
+                      (d) => {
+                        'id': d.id,
+                        'secret': d.preloginSecret ?? d.secret,
+                      },
+                    )
                     .toList(),
               );
             }
           : null,
     ),
   );
-  getIt.registerLazySingleton<WebSocketService>(() => WebSocketService());
+  getIt.registerLazySingleton<WebSocketService>(
+    () => WebSocketService(identityLoader: AgentIdentity.load),
+  );
   getIt.registerLazySingleton<FlowBrowserService>(
     () => FlowBrowserService(getIt<WebSocketService>()),
   );

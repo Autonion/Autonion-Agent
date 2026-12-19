@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'agent_identity.dart';
+import 'ollama_gateway.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -91,6 +94,48 @@ class WebSocketClientCommand {
 /// default-deny quarantine for unauthenticated LAN clients, and pairing support.
 class WebSocketService extends ChangeNotifier {
   HttpServer? _server;
+  HttpServer? _extensionServer;
+  final Future<AgentIdentity> Function()? identityLoader;
+  AgentIdentity? _identity;
+  final OllamaGateway _ollama;
+  final bool localTest;
+  WebSocketService({
+    this.identityLoader,
+    this.localTest = false,
+    OllamaGateway? gateway,
+  }) : _ollama = gateway ?? OllamaGateway();
+
+  String? get tlsFingerprint => _identity?.fingerprint;
+  String? get comparisonCode => _identity?.comparisonCode;
+  bool get shareLocalModels => _ollama.enabled;
+
+  void sendOllamaAccess(ConnectedClient session) {
+    if (_identity == null ||
+        !session.isAuthenticated ||
+        session.isExtension ||
+        session.isLoopback ||
+        !_sessions.contains(session)) {
+      return;
+    }
+    sendToClient(session.socket, {
+      'type': 'ollama_access',
+      'token': _ollama.grant(session),
+    });
+  }
+
+  Future<void> setShareLocalModels(bool enabled) async {
+    if (_identity == null || !isRunning) return;
+    _ollama.setEnabled(enabled);
+    for (final session in _sessions.toList()) {
+      sendOllamaAccess(session);
+    }
+    notifyListeners();
+    await (await SharedPreferences.getInstance()).setBool(
+      'share_local_ollama_v1',
+      enabled,
+    );
+  }
+
   Future<int>? _starting;
   bool _disposed = false;
 
@@ -160,12 +205,13 @@ class WebSocketService extends ChangeNotifier {
     if (session != null) {
       session.markAuthenticated(deviceId: deviceId, deviceName: deviceName);
       for (final old in getSessionsByDeviceId(deviceId)) {
-        if (!identical(old, session))
+        if (!identical(old, session)) {
           disconnectClient(
             old.socket,
             code: 4000,
             reason: 'Replaced by authenticated connection',
           );
+        }
       }
       _log(
         'Client authenticated: $deviceName ($deviceId) from ${session.remoteIp}',
@@ -268,11 +314,18 @@ class WebSocketService extends ChangeNotifier {
 
   Future<int> _startServer() async {
     // Top-level request handler captures connection metadata per request
-    Future<Response> handler(Request request) async {
+    Future<Response> handler(Request request, {bool secure = false}) async {
+      if (secure && request.url.path.startsWith('ollama/')) {
+        return _ollama.handle(request);
+      }
+      if (secure && request.headers.containsKey('origin')) {
+        return Response.forbidden('Not a browser endpoint');
+      }
       if (request.url.path == 'automation') {
         final connInfo =
             request.context['shelf.io.connection_info'] as HttpConnectionInfo?;
-        final isLoopback = connInfo?.remoteAddress.isLoopback ?? false;
+        final isLoopback =
+            !secure && (connInfo?.remoteAddress.isLoopback ?? false);
         final remoteIp = connInfo?.remoteAddress.address ?? 'unknown';
 
         final perRequestWsHandler = webSocketHandler((
@@ -292,41 +345,49 @@ class WebSocketService extends ChangeNotifier {
       final serverPort = _server?.port ?? '?';
       return Response.ok(
         'Autonion Agent is running.\n'
-        'WebSocket endpoint: ws://<IP>:$serverPort${AppConfig.webSocketPath}\n',
+        'WebSocket endpoint: ${secure ? 'wss' : 'ws'}://<IP>:$serverPort${AppConfig.webSocketPath}\n',
         headers: {'Content-Type': 'text/plain'},
       );
     }
 
-    try {
-      _server = await shelf_io.serve(
-        handler,
-        InternetAddress.anyIPv4,
-        AppConfig.defaultWebSocketPort,
+    // Browser integration stays on localhost. Never expose plaintext on a LAN listener.
+    if (identityLoader == null) {
+      _server = await shelf_io.serve(handler, InternetAddress.loopbackIPv4, 0);
+    } else {
+      final identity = await identityLoader!();
+      _identity = identity;
+      _ollama.setEnabled(
+        (await SharedPreferences.getInstance()).getBool(
+              'share_local_ollama_v1',
+            ) ??
+            false,
       );
-    } catch (e) {
-      _log(
-        'Port ${AppConfig.defaultWebSocketPort} busy, falling back to dynamic',
+      Future<HttpServer> secureServer(int port) => shelf_io.serve(
+        (req) => handler(req, secure: true),
+        localTest ? InternetAddress.loopbackIPv4 : InternetAddress.anyIPv4,
+        port,
+        securityContext: identity.context,
       );
-      _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, 0);
-    }
-
-    _log('Server listening on 0.0.0.0:${_server!.port}');
-
-    try {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-      );
-      for (var iface in interfaces) {
-        for (var addr in iface.addresses) {
-          if (!addr.isLoopback) {
-            _log(
-              'Reachable at: ws://${addr.address}:${_server!.port}${AppConfig.webSocketPath}',
-            );
-          }
-        }
+      try {
+        _server = await secureServer(localTest ? 0 : 4546);
+      } on SocketException {
+        _server = await secureServer(0);
       }
-    } catch (_) {}
-
+      try {
+        if (!localTest) {
+          _extensionServer = await shelf_io.serve(
+            handler,
+            InternetAddress.loopbackIPv4,
+            AppConfig.defaultWebSocketPort,
+          );
+        }
+      } on SocketException {
+        _log(
+          'Browser extension port busy. Close the other Agent instance and restart.',
+        );
+      }
+      _log('Secure companion endpoint on port ${_server!.port}');
+    }
     notifyListeners();
     return _server!.port;
   }
@@ -420,6 +481,16 @@ class WebSocketService extends ChangeNotifier {
               notifyListeners();
             }
 
+            if (_identity != null &&
+                session.isLoopback &&
+                !session.isExtension) {
+              return;
+            }
+            if ((session.isAuthenticated || session.isExtension) &&
+                (type == 'client_info' || type == 'pairing_submit')) {
+              return;
+            }
+
             // 3. Strict Default-Deny Allowlist for unauthenticated sockets
             const allowedUnauthTypes = {'client_info', 'pairing_submit'};
             if (!session.isAuthenticated &&
@@ -446,6 +517,7 @@ class WebSocketService extends ChangeNotifier {
 
   void _removeSession(ConnectedClient session) {
     if (!_sessions.remove(session)) return;
+    _ollama.revoke(session);
     session.cancelAuthTimeout();
     _onClientDisconnected(session.socket);
     notifyListeners();
@@ -467,6 +539,10 @@ class WebSocketService extends ChangeNotifier {
       await _starting;
     } catch (_) {}
     try {
+      _ollama.setEnabled(false);
+      _identity = null;
+      await _extensionServer?.close(force: true);
+      _extensionServer = null;
       await _server?.close(force: true);
     } catch (e) {
       _log('Error closing server: $e');

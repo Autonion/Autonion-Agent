@@ -109,6 +109,7 @@ class ConnectionProvider extends ChangeNotifier {
   PendingPairing? _activePairing;
 
   bool get isRunning => _isRunning;
+  String? get comparisonCode => _ws.comparisonCode;
   int? get port => _port;
   DeviceInfoService get deviceInfo => _deviceInfo;
   WebSocketService get ws => _ws;
@@ -185,6 +186,7 @@ class ConnectionProvider extends ChangeNotifier {
       _log.info('APP', 'WebSocket Server started on port $_port');
 
       // 2. Start mDNS Advertising
+      _discovery.tlsFingerprint = _ws.tlsFingerprint;
       await _discovery.startAdvertising(_port!);
       _log.info(
         'APP',
@@ -437,7 +439,11 @@ class ConnectionProvider extends ChangeNotifier {
     );
 
     if (_ws.getClientSession(client) != session) return;
-    if (isPaired) {
+    // Legacy records have a single credential shared with the sign-in helper.
+    // Require a fresh PIN once to establish a dedicated TLS credential.
+    if (isPaired &&
+        (_ws.tlsFingerprint == null ||
+            _pairedDevices.getDeviceById(deviceId)?.preloginSecret != null)) {
       _ws.markClientAuthenticated(
         client,
         deviceId: deviceId,
@@ -459,6 +465,7 @@ class ConnectionProvider extends ChangeNotifier {
           'clients': _ws.authenticatedClientsCount,
         },
       });
+      _ws.sendOllamaAccess(session);
       return;
     }
 
@@ -579,6 +586,19 @@ class ConnectionProvider extends ChangeNotifier {
           ? deviceSecret
           : _activePairing!.deviceSecret;
 
+      final helperSecret = command['preloginSecret'] as String?;
+      if (_ws.tlsFingerprint != null &&
+          (secretToUse.length < 32 ||
+              helperSecret == null ||
+              helperSecret.length < 32 ||
+              helperSecret == secretToUse)) {
+        _ws.disconnectClient(
+          client,
+          code: 4003,
+          reason: 'Update your companion',
+        );
+        return;
+      }
       final acceptedPairing = _activePairing!;
       _activePairing?.expiryTimer.cancel();
 
@@ -586,6 +606,7 @@ class ConnectionProvider extends ChangeNotifier {
         id: deviceId,
         name: deviceName,
         secret: secretToUse,
+        preloginSecret: helperSecret,
         pairedAt: DateTime.now(),
         lastSeen: DateTime.now(),
         lastIp: session.remoteIp,
@@ -617,6 +638,7 @@ class ConnectionProvider extends ChangeNotifier {
           'clients': _ws.authenticatedClientsCount,
         },
       });
+      _ws.sendOllamaAccess(session);
 
       notifyListeners();
     } else {
