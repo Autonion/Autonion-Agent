@@ -14,7 +14,10 @@ void main() {
   tearDown(() async => getIt.reset());
 
   UpdateService register(http.Response response) {
-    final service = UpdateService(client: MockClient((_) async => response));
+    final service = UpdateService(
+      currentVersion: '2.0.6',
+      client: MockClient((_) async => response),
+    );
     getIt.registerSingleton<UpdateService>(
       service,
       dispose: (value) => value.dispose(),

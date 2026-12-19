@@ -91,7 +91,10 @@ void main() {
       release('v3.0.0', extra: {'draft': true}),
       release('v3.0.0', extra: {'prerelease': true}),
     ]) {
-      final service = UpdateService(client: MockClient((_) async => response));
+      final service = UpdateService(
+        currentVersion: '2.0.6',
+        client: MockClient((_) async => response),
+      );
       await service.checkForUpdate();
       expect(service.hasUpdate, isFalse);
       expect(service.status, UpdateStatus.noRelease);
@@ -110,6 +113,7 @@ void main() {
         release('v2.0.7', extra: {'body': 42}),
       ]) {
         final service = UpdateService(
+          currentVersion: '2.0.6',
           client: MockClient((_) async => response),
         );
         await service.checkForUpdate();
@@ -132,6 +136,7 @@ void main() {
         'https://github.com/other/repo/releases/tag/v2.0.7',
       ]) {
         final service = UpdateService(
+          currentVersion: '2.0.6',
           client: MockClient(
             (_) async => release('v2.0.7', extra: {'html_url': url}),
           ),
@@ -148,7 +153,10 @@ void main() {
     '404 clears an obsolete release and has a distinct user-visible result',
     () async {
       var response = release('v2.0.7');
-      final service = UpdateService(client: MockClient((_) async => response));
+      final service = UpdateService(
+        currentVersion: '2.0.6',
+        client: MockClient((_) async => response),
+      );
       addTearDown(service.dispose);
       await service.checkForUpdate();
       response = http.Response('{}', 404);
@@ -164,7 +172,10 @@ void main() {
     'failure preserves a previously discovered release while explaining the error',
     () async {
       var response = release('v2.0.7');
-      final service = UpdateService(client: MockClient((_) async => response));
+      final service = UpdateService(
+        currentVersion: '2.0.6',
+        client: MockClient((_) async => response),
+      );
       addTearDown(service.dispose);
       await service.checkForUpdate();
       response = http.Response('{}', 500);
@@ -180,6 +191,7 @@ void main() {
     () async {
       var tag = 'v2.0.7';
       final service = UpdateService(
+        currentVersion: '2.0.6',
         client: MockClient((_) async => release(tag)),
       );
       addTearDown(service.dispose);
@@ -202,6 +214,7 @@ void main() {
     final gate = Completer<http.Response>();
     var calls = 0;
     final service = UpdateService(
+      currentVersion: '2.0.6',
       client: MockClient((_) {
         calls++;
         return gate.future;
@@ -224,6 +237,7 @@ void main() {
       fakeAsync((time) {
         var calls = 0;
         final service = UpdateService(
+          currentVersion: '2.0.6',
           client: MockClient((_) async {
             calls++;
             if (calls == 1) throw http.ClientException('Offline');
@@ -253,6 +267,7 @@ void main() {
     fakeAsync((time) {
       var calls = 0;
       final service = UpdateService(
+        currentVersion: '2.0.6',
         client: MockClient((_) async {
           calls++;
           return http.Response('{}', 503);
@@ -277,6 +292,7 @@ void main() {
         final clock = time.getClock(DateTime.utc(2026, 9, 21));
         var calls = 0;
         final service = UpdateService(
+          currentVersion: '2.0.6',
           now: clock.now,
           client: MockClient((_) async {
             calls++;
@@ -313,6 +329,7 @@ void main() {
   test('hung requests time out and can be retried', () {
     fakeAsync((time) {
       final service = UpdateService(
+        currentVersion: '2.0.6',
         client: MockClient((_) => Completer<http.Response>().future),
       );
       service.checkForUpdate();
@@ -327,7 +344,10 @@ void main() {
     'disposing during a request prevents notifications and timer rescheduling',
     () async {
       final gate = Completer<http.Response>();
-      final service = UpdateService(client: MockClient((_) => gate.future));
+      final service = UpdateService(
+        currentVersion: '2.0.6',
+        client: MockClient((_) => gate.future),
+      );
       var notifications = 0;
       service.addListener(() => notifications++);
       final pending = service.checkForUpdate();
