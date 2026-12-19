@@ -25,6 +25,9 @@ Name: "{autodesktop}\Autonion Agent"; Filename: "{app}\autonion_cross_device.exe
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"
 
 [Run]
+; Limit the signed-in Agent listener to this program on the local private network.
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""Autonion Agent TLS"" program=""{app}\autonion_cross_device.exe"""; Flags: runhidden waituntilterminated
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Autonion Agent TLS"" dir=in action=allow profile=private remoteip=localsubnet protocol=TCP localport=4546 program=""{app}\autonion_cross_device.exe"""; Flags: runhidden waituntilterminated
 Filename: "{cmd}"; Parameters: "/C schtasks /Delete /TN ""Autonion Unlock Helper"" /F"; Flags: runhidden waituntilterminated; StatusMsg: "Removing legacy unlock scheduled task..."
 Filename: "{app}\autonion_unlock_helper.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; StatusMsg: "Installing unlock helper service..."
 ; Firewall rules for the native pre-login service (profile=any is critical for pre-login network state)
@@ -39,6 +42,7 @@ Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Autonion Un
 Filename: "{app}\autonion_cross_device.exe"; Description: "Launch Autonion Agent"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""Autonion Agent TLS"" program=""{app}\autonion_cross_device.exe"""; Flags: runhidden waituntilterminated
 Filename: "{app}\autonion_unlock_helper.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
 Filename: "{cmd}"; Parameters: "/C schtasks /Delete /TN ""Autonion Unlock Helper"" /F"; Flags: runhidden waituntilterminated
 ; Clean up firewall rules on uninstall
