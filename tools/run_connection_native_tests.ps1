@@ -1,4 +1,4 @@
-# Prerequisites: Visual Studio C++ workload, Windows SDK, and a Windows Debug Flutter build.
+# Prerequisites: Visual Studio C++ workload, Windows SDK, Python 3.10+, and a Windows Debug Flutter build.
 $ErrorActionPreference = 'Stop'
 $agentRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -30,8 +30,8 @@ try {
         & (Join-Path $outputPath "$testName.exe")
         if ($LASTEXITCODE -ne 0) { throw "$testName failed" }
     }
-    & $compiler /nologo /std:c++17 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX "$helper/prelogin_wire_test.cpp" /Feprelogin_wire_test.exe /link Advapi32.lib Crypt32.lib User32.lib Ws2_32.lib Wtsapi32.lib
+    & $compiler /nologo /std:c++17 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX "$helper/prelogin_wire_test.cpp" /Feprelogin_wire_test.exe /link Advapi32.lib Crypt32.lib User32.lib Ws2_32.lib Wtsapi32.lib Secur32.lib Ncrypt.lib
     if ($LASTEXITCODE -ne 0) { throw 'Pre-login wire test compilation failed' }
-    ./prelogin_wire_test.exe "$helper/testdata/gson-client-info.json"
+    & python "$helper/prelogin_wire_test.py" (Join-Path $outputPath "prelogin_wire_test.exe")
     if ($LASTEXITCODE -ne 0) { throw 'Pre-login wire test failed' }
 } finally { Pop-Location }

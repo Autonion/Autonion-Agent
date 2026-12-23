@@ -86,6 +86,7 @@ void main() {
         clipboardSyncService: QuietClipboard(),
         triggerRuleService: TriggerRuleService(),
         pairedDeviceService: paired,
+        preloginFingerprint: () async => 'b' * 64,
       );
       final http = HttpClient()..findProxy = (_) => 'DIRECT';
       http.badCertificateCallback = (cert, host, port) =>
@@ -187,7 +188,10 @@ void main() {
             'deviceSecret': '',
           }),
         );
-        expect((await receive('auth_result'))['status'], 'pairing_required');
+        final challenge = await receive('auth_result');
+        expect(challenge['status'], 'pairing_required');
+        expect(challenge.containsKey('prelogin_tls_sha256'), isFalse);
+        expect(provider.companionWarning, contains('1.2.0'));
         await until(() => provider.activePairing != null);
         socket.add(
           jsonEncode({
@@ -198,7 +202,10 @@ void main() {
             'preloginSecret': 'b' * 44,
           }),
         );
-        expect((await receive('auth_result'))['status'], 'paired_success');
+        final ack = await receive('auth_result');
+        expect(ack['status'], 'paired_success');
+        expect(ack['prelogin_tls_sha256'], 'b' * 64);
+        expect(ack['min_companion_version'], '1.2.0');
         final token = (await receive('ollama_access'))['token'] as String;
         expect(await send('tags', token: token), 200);
         expect(await send('pull', token: token, model: 'test:local'), 404);

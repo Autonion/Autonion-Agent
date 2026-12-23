@@ -24,68 +24,22 @@ void SaveSyntheticTrust(bool trusted = true) {
       "{\"trustedDevicesDpapiB64\":\"" + JsonEscape(protected_snapshot) + "\"}"), "Write synthetic trust");
 }
 
-class Connection {
- public:
-  SOCKET client = INVALID_SOCKET;
-  HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  std::thread worker;
-  Connection() {
-    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    Check(listener != INVALID_SOCKET, "Create loopback listener");
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    Check(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "Bind loopback");
-    int size = sizeof(address);
-    Check(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0, "Query loopback port");
-    Check(listen(listener, 1) == 0, "Listen loopback");
-    client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    Check(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "Connect loopback");
-    SOCKET server = accept(listener, nullptr, nullptr);
-    closesocket(listener);
-    Check(server != INVALID_SOCKET, "Accept loopback");
-    DWORD timeout = 3000;
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-    worker = std::thread([this, server] {
-      HandlePreloginClient(server, stop_event, NeverUnlocked);
-      shutdown(server, SD_BOTH);
-      closesocket(server);
-    });
-  }
-  ~Connection() {
-    SetEvent(stop_event);
-    shutdown(client, SD_BOTH);
-    closesocket(client);
-    worker.join();
-    CloseHandle(stop_event);
-  }
-  void Upgrade() {
-    Check(SocketSendText(client, "GET /automation HTTP/1.1\r\nHost: localhost\r\n"
-        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"), "Send upgrade");
-    std::string response;
-    Check(ReadHttpUpgradeRequest(client, &response) && response.find("101 Switching Protocols") != std::string::npos,
-        "Upgrade accepted");
-  }
-  void Send(const std::string& payload) {
-    std::vector<uint8_t> frame{0x81};
-    if (payload.size() < 126) frame.push_back(static_cast<uint8_t>(0x80 | payload.size()));
-    else {
-      Check(payload.size() <= 65535, "Bound fixture size");
-      frame.push_back(0xfe);
-      frame.push_back(static_cast<uint8_t>(payload.size() >> 8));
-      frame.push_back(static_cast<uint8_t>(payload.size()));
+std::string VerifyUnlock(const std::string& request) {
+  const bool ok = ExtractJsonString(request, "flowId") == "unlock-one" &&
+      ExtractJsonString(request, "nodeId") == "synthetic-node" &&
+      Base64Decode(ExtractJsonString(request, "passwordB64")) == "synthetic-password";
+  return MakePipeResponse(ok, ExtractJsonString(request, "requestId"), ok ? "unlock_confirmed" : "unexpected", "");
+}
+
+struct FixtureKey {
+  const std::wstring name = L"Autonion-Test-" + std::to_wstring(GetCurrentProcessId()) +
+      L"-" + std::to_wstring(GetTickCount64());
+  ~FixtureKey() {
+    prelogin::ServiceKey tmp;
+    if (!NCryptOpenStorageProvider(&tmp.provider, MS_KEY_STORAGE_PROVIDER, 0) &&
+        !NCryptOpenKey(tmp.provider, &tmp.key, name.c_str(), 0, 0)) {
+      if (!NCryptDeleteKey(tmp.key, 0)) tmp.key = 0;
     }
-    const uint8_t mask[] = {0x21, 0x32, 0x43, 0x54};
-    frame.insert(frame.end(), mask, mask + 4);
-    for (size_t index = 0; index < payload.size(); ++index)
-      frame.push_back(static_cast<uint8_t>(payload[index]) ^ mask[index % 4]);
-    Check(SocketSendAll(client, frame.data(), frame.size()), "Send masked frame");
-  }
-  std::string Receive() {
-    std::string message;
-    Check(ReceiveWebSocketText(client, &message), "Receive native response");
-    return message;
   }
 };
 }  // namespace
@@ -112,33 +66,51 @@ int wmain(int argc, wchar_t* argv[]) {
     WSADATA winsock{};
     Check(WSAStartup(MAKEWORD(2, 2), &winsock) == 0, "Start test Winsock");
     g_service_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    {
-      Connection connection;
-      connection.Upgrade();
-      connection.Send(android_wire);
-      const auto auth = connection.Receive();
-      Check(ExtractJsonString(auth, "status") == "authenticated" && ExtractJsonBool(auth, "prelogin"), "Native helper must authenticate the Android wire token");
-      connection.Send(R"({"type":"list_flows","transactionId":"fresh-boot"})");
-      const auto flows = connection.Receive();
-      Check(ExtractJsonString(flows, "type") == "flow_list_response" &&
-          ExtractJsonString(flows, "transactionId") == "fresh-boot" &&
-          flows.find("unlock-one") != std::string::npos && flows.find("unlock-two") != std::string::npos,
-          "Native helper must serve persisted flow metadata without a desktop app");
-      SaveSyntheticTrust(false);
-      connection.Send(R"({"type":"list_flows","transactionId":"after-revocation"})");
-      Check(ExtractJsonString(connection.Receive(), "status") == "pairing_revoked", "Revocation must still reject commands");
+std::string password;
+    Check(ProtectSecret("synthetic-password", &password), "Synthetic credential");
+    Check(WriteTextFile(CredentialPathForFlow("unlock-one"),
+        "{\"flowId\":\"unlock-one\",\"flowName\":\"Unlock one\",\"nodeId\":\"synthetic-node\","
+        "\"passwordDpapiB64\":\"" + password + "\"}"), "Synthetic unlock file");
+    FixtureKey key;
+    const auto path = (GetCredentialRootDir() / L"test.cer").wstring();
+    prelogin::Identity tls;
+    Check(tls.Load(key.name, path), "Create test certificate");
+    prelogin::Identity restored;
+    Check(restored.Load(key.name, path) && restored.pin() == tls.pin(), "Restore same key and certificate");
+
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Check(listener != INVALID_SOCKET, "Create loopback listener");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    Check(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "Bind loopback");
+    int size = sizeof(address);
+    Check(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0, "Query loopback port");
+    Check(listen(listener, 1) == 0, "Listen loopback");
+    std::cout << ntohs(address.sin_port) << " " << tls.pin() << " "
+              << Base64Encode(BytesFromString(ReadTextFile(path))) << std::endl;
+    std::thread worker([&] {
+      while (true) {
+        const SOCKET client = accept(listener, nullptr, nullptr);
+        if (client == INVALID_SOCKET) break;
+        HandlePreloginClient(client, g_service_stop_event, NeverUnlocked, tls, VerifyUnlock);
+        shutdown(client, SD_BOTH);
+        closesocket(client);
+      }
+    });
+    std::string command;
+    while (std::getline(std::cin, command)) {
+      if (command == "stop") break;
+      if (command == "revoke") SaveSyntheticTrust(false);
+      else if (command == "restore") SaveSyntheticTrust();
+      std::cout << "ok" << std::endl;
     }
-    SaveSyntheticTrust();
-    {
-      Connection connection;
-      connection.Upgrade();
-      connection.Send(R"({"type":"client_info","deviceId":"synthetic-phone","deviceSecret":"wrong"})");
-      Check(ExtractJsonString(connection.Receive(), "status") == "authentication_failed", "Incorrect token must remain rejected");
-    }
+    SetEvent(g_service_stop_event);
+    closesocket(listener);
+    worker.join();
     CloseHandle(g_service_stop_event);
     g_service_stop_event = nullptr;
     WSACleanup();
-    std::cout << "Native pre-login wire authentication, persisted flow listing, and revocation passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';

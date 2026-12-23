@@ -122,7 +122,21 @@ class ConnectionProvider extends ChangeNotifier {
   String? get companionWarning => _companionWarning;
   String? get companionVersion => _companionVersion;
 
+  final Future<String?> Function()? preloginFingerprint;
+
+  Future<Map<String, String>> _helperTrust() async {
+    if (_ws.tlsFingerprint == null || preloginFingerprint == null) return {};
+    final pin = await preloginFingerprint!();
+    if (pin == null ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(pin) ||
+        pin == _ws.tlsFingerprint) {
+      return {};
+    }
+    return {'prelogin_tls_sha256': pin};
+  }
+
   ConnectionProvider({
+    this.preloginFingerprint,
     required LoggingService loggingService,
     required WebSocketService webSocketService,
     required DiscoveryService discoveryService,
@@ -293,7 +307,7 @@ class ConnectionProvider extends ChangeNotifier {
           _companionWarning =
               'Connected Android app appears to be outdated. '
               'Update to v${AppConfig.minRequiredCompanionVersion}+ for full compatibility '
-              '(Flows, clipboard sync control).';
+              '(secure Windows sign-in and local models).';
           _log.warn('APP', _companionWarning!);
           notifyListeners();
         }
@@ -405,7 +419,7 @@ class ConnectionProvider extends ChangeNotifier {
         _companionWarning =
             'Connected Android app v$version is outdated. '
             'Update to v${AppConfig.minRequiredCompanionVersion}+ for full compatibility '
-            '(Flows, clipboard sync control).';
+            '(secure Windows sign-in and local models).';
         _log.warn('APP', _companionWarning!);
       } else {
         _companionWarning = null;
@@ -444,6 +458,8 @@ class ConnectionProvider extends ChangeNotifier {
     if (isPaired &&
         (_ws.tlsFingerprint == null ||
             _pairedDevices.getDeviceById(deviceId)?.preloginSecret != null)) {
+      final helperTrust = await _helperTrust();
+      if (_ws.getClientSession(client) != session) return;
       _ws.markClientAuthenticated(
         client,
         deviceId: deviceId,
@@ -459,6 +475,7 @@ class ConnectionProvider extends ChangeNotifier {
         'agent_name': _deviceInfo.deviceName,
         'version': AppConfig.appVersion,
         'min_companion_version': AppConfig.minRequiredCompanionVersion,
+        ...helperTrust,
         'timestamp': DateTime.now().toIso8601String(),
         'server_info': {
           'port': _ws.activePort,
@@ -618,6 +635,8 @@ class ConnectionProvider extends ChangeNotifier {
         return;
       }
       _activePairing = null;
+      final helperTrust = await _helperTrust();
+      if (_ws.getClientSession(client) != session) return;
       _ws.markClientAuthenticated(
         client,
         deviceId: deviceId,
@@ -632,6 +651,7 @@ class ConnectionProvider extends ChangeNotifier {
         'agent_name': _deviceInfo.deviceName,
         'version': AppConfig.appVersion,
         'min_companion_version': AppConfig.minRequiredCompanionVersion,
+        ...helperTrust,
         'timestamp': DateTime.now().toIso8601String(),
         'server_info': {
           'port': _ws.activePort,

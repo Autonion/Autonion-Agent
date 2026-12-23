@@ -159,6 +159,9 @@ Future<void> setupServiceLocator() async {
       clipboardSyncService: getIt<ClipboardSyncService>(),
       triggerRuleService: getIt<TriggerRuleService>(),
       pairedDeviceService: getIt<PairedDeviceService>(),
+      preloginFingerprint: Platform.isWindows
+          ? getIt<UnlockServicePipe>().preloginFingerprint
+          : null,
     ),
   );
 }

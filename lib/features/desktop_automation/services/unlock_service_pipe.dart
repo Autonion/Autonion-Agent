@@ -106,6 +106,34 @@ class UnlockServicePipe {
 
   // ── Public API ──────────────────────────────────────────────
 
+  /// Only the SHA-256 digest of the service certificate leaves Windows.
+  Future<String?> preloginFingerprint() async {
+    try {
+      final id = _makeRequestId();
+      final request = jsonEncode({
+        'action': 'preloginTlsFingerprint',
+        'requestId': id,
+      });
+      final raw = await Isolate.run(
+        () => _pipeRoundTrip(request),
+      ).timeout(const Duration(seconds: 4));
+      if (raw == null) return null;
+      final response = jsonDecode(raw) as Map<String, dynamic>;
+      final data = response['data'];
+      if (response['success'] != true ||
+          data is! Map ||
+          data['requestId'] != id) {
+        return null;
+      }
+      final pin = data['message'];
+      return pin is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(pin)
+          ? pin
+          : null;
+    } catch (_) {
+      return null; // Signed-in features remain available without the helper.
+    }
+  }
+
   /// Check whether the named pipe is currently accepting connections.
   Future<bool> isServiceAvailable() async {
     try {
