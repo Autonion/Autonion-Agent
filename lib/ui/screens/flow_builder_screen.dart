@@ -747,58 +747,53 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
   Widget _buildConfigPanel(FlowBuilderProvider provider) {
     final node = provider.selectedNode!;
 
-    return Container(
+    return SizedBox(
       width: 300,
-      decoration: const BoxDecoration(
+      height: double.infinity,
+      child: Material(
         color: AppColors.surface,
-        border: Border(left: BorderSide(color: AppColors.border)),
-      ),
-      child: Column(
-        children: [
-          Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        shape: const Border(left: BorderSide(color: AppColors.border)),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Header
+              Row(
                 children: [
-                  // Header
-                  Row(
-                    children: [
-                      Icon(
-                        _nodeIcon(node.nodeType),
-                        color: AppColors.accent,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          node.nodeType.displayName,
-                          style: const TextStyle(
-                            color: AppColors.textPrimary,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ],
+                  Icon(
+                    _nodeIcon(node.nodeType),
+                    color: AppColors.accent,
+                    size: 20,
                   ),
-                  const SizedBox(height: 16),
-                  const Divider(color: AppColors.divider),
-                  const SizedBox(height: 12),
-
-                  // Label
-                  _configField('Label', node.label, (val) {
-                    node.label = val;
-                    provider.updateNode(node);
-                  }),
-
-                  // Type-specific fields
-                  ..._buildTypeSpecificFields(provider, node),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      node.nodeType.displayName,
+                      style: const TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
                 ],
               ),
-            ),
+              const SizedBox(height: 16),
+              const Divider(color: AppColors.divider),
+              const SizedBox(height: 12),
+
+              // Label
+              _configField('Label', node.label, (val) {
+                node.label = val;
+                provider.updateNode(node);
+              }),
+
+              // Type-specific fields
+              ..._buildTypeSpecificFields(provider, node),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
