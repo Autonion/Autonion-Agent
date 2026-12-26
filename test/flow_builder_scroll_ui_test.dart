@@ -40,8 +40,19 @@ class _BuilderState extends ChangeNotifier implements FlowBuilderProvider {
   String? get connectingFromNodeId => null;
   @override
   bool get isExecuting => false;
+  bool dirty = true;
+  bool closed = false;
+  bool failSave = false;
   @override
-  bool get isDirty => true;
+  bool get isDirty => dirty;
+  @override
+  void closeBuilder() => closed = true;
+  @override
+  Future<void> saveFlow() async {
+    if (failSave) throw StateError('test write failure');
+    dirty = false;
+  }
+
   @override
   List<FlowStepProgress> get progressLog => const [
     FlowStepProgress(
@@ -93,6 +104,27 @@ Future<void> _showBuilder(WidgetTester tester, _BuilderState provider) async {
 }
 
 void main() {
+  for (final choice in ['Cancel', 'Discard', 'Save', 'Failed save']) {
+    testWidgets('Back with unsaved changes: $choice', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final state = _BuilderState()..failSave = choice == 'Failed save';
+      await _showBuilder(tester, state);
+      await tester.tap(find.byTooltip('Back to list'));
+      await tester.pumpAndSettle();
+      expect(find.text('Save changes?'), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text(state.failSave ? 'Save' : choice),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(state.closed, choice == 'Save' || choice == 'Discard');
+      expect(state.dirty, choice != 'Save');
+    });
+  }
+
   testWidgets('Swipe gesture selector keeps the picked path', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1280, 1100));
     addTearDown(() => tester.binding.setSurfaceSize(null));

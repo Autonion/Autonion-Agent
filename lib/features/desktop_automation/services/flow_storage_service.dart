@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
 
 import '../../../core/services/logging_service.dart';
 import '../models/desktop_flow_models.dart';
@@ -14,25 +15,27 @@ import '../models/desktop_flow_models.dart';
 class FlowStorageService {
   final LoggingService _log;
   late final Directory _flowsDir;
-  bool _initialized = false;
+  final Directory? root;
+  Future<void>? _initializing;
 
-  FlowStorageService({required LoggingService log}) : _log = log;
+  FlowStorageService({required LoggingService log, this.root}) : _log = log;
 
   /// Ensure the flows directory exists. Called lazily on first operation.
-  Future<void> _ensureInitialized() async {
-    if (_initialized) return;
+  Future<void> _ensureInitialized() => _initializing ??= _initialize();
 
+  Future<void> _initialize() async {
     final home =
         Platform.environment['USERPROFILE'] ??
         Platform.environment['HOME'] ??
         '.';
-    _flowsDir = Directory(p.join(home, '.autonion', 'flows'));
+    _flowsDir = Directory(
+      p.join(root?.path ?? p.join(home, '.autonion'), 'flows'),
+    );
 
     if (!await _flowsDir.exists()) {
       await _flowsDir.create(recursive: true);
       _log.info('FlowStorage', 'Created flows directory: ${_flowsDir.path}');
     }
-    _initialized = true;
   }
 
   /// Path for a given flow ID.
@@ -44,7 +47,13 @@ class FlowStorageService {
     flow.updatedAt = DateTime.now();
     final file = File(_flowPath(flow.id));
     final json = const JsonEncoder.withIndent('  ').convert(flow.toJson());
-    await file.writeAsString(json);
+    final temp = File('${file.path}.${const Uuid().v4()}.tmp');
+    try {
+      await temp.writeAsString(json, flush: true);
+      await temp.rename(file.path);
+    } finally {
+      if (await temp.exists()) await temp.delete();
+    }
     _log.info('FlowStorage', 'Saved flow: "${flow.name}" (${flow.id})');
   }
 
@@ -119,24 +128,87 @@ class FlowStorageService {
     return flows.map((f) => FlowManifest.fromFlow(f)).toList();
   }
 
+  // Templates travel inside the JSON. Never read a path supplied by an import.
+  Future<Map<String, dynamic>> _portable(DesktopFlow flow) async {
+    final json = flow.toJson();
+    final templates = <String, String>{};
+    for (final map in json['nodes'] as List) {
+      map.remove('hasUnlockPassword');
+      final path = map.remove('templateImagePath') as String?;
+      if (path == null || path.isEmpty) continue;
+      final bytes = await File(path).readAsBytes();
+      _checkTemplate(bytes);
+      templates[map['id'] as String] = base64Encode(bytes);
+    }
+    if (templates.isNotEmpty) json['templatePngs'] = templates;
+    return json;
+  }
+
+  void _checkTemplate(List<int> bytes) {
+    const png = [137, 80, 78, 71, 13, 10, 26, 10];
+    if (bytes.length < 33 ||
+        !png.asMap().entries.every((e) => bytes[e.key] == e.value)) {
+      throw const FormatException('Invalid visual template PNG');
+    }
+  }
+
+  Future<DesktopFlow> _restoreCopy(Map<String, dynamic> json) async {
+    final original = DesktopFlow.fromJson(json);
+    final copy = DesktopFlow(
+      name: original.name,
+      description: original.description,
+      version: original.version,
+      tags: original.tags,
+      trigger: original.trigger,
+    );
+    final templates = json['templatePngs'] as Map? ?? const {};
+    final ids = <String, String>{};
+    final dir = Directory(
+      p.join(_flowsDir.parent.path, 'visual_templates', copy.id),
+    );
+    for (final node in original.nodes) {
+      if (ids.containsKey(node.id)) {
+        throw const FormatException('Duplicate node ID');
+      }
+      final id = const Uuid().v4();
+      ids[node.id] = id;
+      final clone = DesktopFlowNode.fromJson({
+        ...node.toJson(),
+        'id': id,
+        'hasUnlockPassword': false,
+        'templateImagePath': null,
+      });
+      final encoded = templates[node.id] as String?;
+      if (encoded != null &&
+          node.nodeType == DesktopFlowNodeType.visualTrigger) {
+        final bytes = base64Decode(encoded);
+        _checkTemplate(bytes);
+        await dir.create(recursive: true);
+        final file = File(p.join(dir.path, '$id.png'));
+        await file.writeAsBytes(bytes, flush: true);
+        clone.templateImagePath = file.path;
+      }
+      copy.nodes.add(clone);
+    }
+    for (final edge in original.edges) {
+      copy.edges.add(
+        DesktopFlowEdge.fromJson({
+          ...edge.toJson(),
+          'fromNodeId': ids[edge.fromNodeId]!,
+          'toNodeId': ids[edge.toNodeId]!,
+        }),
+      );
+    }
+    return copy;
+  }
+
   /// Duplicate an existing flow with a new ID and name.
   Future<DesktopFlow?> duplicateFlow(String id, {String? newName}) async {
     final original = await loadFlow(id);
     if (original == null) return null;
 
-    final duplicate = DesktopFlow(
-      name: newName ?? '${original.name} (Copy)',
-      description: original.description,
-      version: original.version,
-      nodes: original.nodes
-          .map((n) => DesktopFlowNode.fromJson(n.toJson()))
-          .toList(),
-      edges: original.edges
-          .map((e) => DesktopFlowEdge.fromJson(e.toJson()))
-          .toList(),
-      tags: List<String>.from(original.tags),
-      trigger: FlowTrigger.fromJson(original.trigger.toJson()),
-    );
+    final duplicate = await _restoreCopy(await _portable(original));
+    duplicate.name = newName ?? '${original.name} (Copy)';
 
     await saveFlow(duplicate);
     _log.info(
@@ -155,7 +227,9 @@ class FlowStorageService {
     }
 
     try {
-      final json = const JsonEncoder.withIndent('  ').convert(flow.toJson());
+      final json = const JsonEncoder.withIndent(
+        '  ',
+      ).convert(await _portable(flow));
       final file = File(filePath);
       await file.writeAsString(json);
       _log.info('FlowStorage', 'Exported flow "${flow.name}" to: $filePath');
@@ -179,23 +253,7 @@ class FlowStorageService {
 
       final content = await file.readAsString();
       final json = jsonDecode(content) as Map<String, dynamic>;
-      final imported = DesktopFlow.fromJson(json);
-
-      // Assign a new ID to avoid collisions with existing flows
-      final newFlow = DesktopFlow(
-        name: imported.name,
-        description: imported.description,
-        version: imported.version,
-        nodes: imported.nodes
-            .map((n) => DesktopFlowNode.fromJson(n.toJson()))
-            .toList(),
-        edges: imported.edges
-            .map((e) => DesktopFlowEdge.fromJson(e.toJson()))
-            .toList(),
-        tags: List<String>.from(imported.tags),
-        trigger: FlowTrigger.fromJson(imported.trigger.toJson()),
-      );
-
+      final newFlow = await _restoreCopy(json);
       await saveFlow(newFlow);
       _log.info(
         'FlowStorage',

@@ -127,7 +127,10 @@ Future<void> setupServiceLocator() async {
     final flowStorage = FlowStorageService(log: log);
     getIt.registerSingleton<FlowStorageService>(flowStorage);
 
-    final secureCredentials = SecureCredentialService(log: log);
+    final secureCredentials = SecureCredentialService(
+      log: log,
+      flows: flowStorage,
+    );
     getIt.registerSingleton<SecureCredentialService>(secureCredentials);
 
     final unlockPipe = UnlockServicePipe(log: log);

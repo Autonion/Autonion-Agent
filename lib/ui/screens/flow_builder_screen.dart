@@ -166,6 +166,58 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
   //  TOOLBAR
   // ═══════════════════════════════════════════════════════
 
+  Future<bool> _saveDraft(FlowBuilderProvider provider) async {
+    try {
+      await provider.saveFlow();
+      return !provider.isDirty;
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save flow: $error')));
+      }
+      return false;
+    }
+  }
+
+  Future<void> _leaveBuilder(
+    FlowBuilderProvider provider,
+    DesktopFlow draft,
+  ) async {
+    if (provider.isDirty) {
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Save changes?'),
+          content: Text('You have unsaved changes in “${draft.name}”.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'discard'),
+              child: const Text('Discard'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, 'save'),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || !identical(provider.currentFlow, draft)) return;
+      if (choice == 'save') {
+        if (!await _saveDraft(provider)) return;
+      } else if (choice != 'discard') {
+        return;
+      }
+    }
+    if (mounted && identical(provider.currentFlow, draft)) {
+      provider.closeBuilder();
+    }
+  }
+
   Widget _buildToolbar(FlowBuilderProvider provider, DesktopFlow flow) {
     return Container(
       height: 52,
@@ -178,7 +230,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         children: [
           // Back button
           IconButton(
-            onPressed: provider.closeBuilder,
+            onPressed: () => _leaveBuilder(provider, flow),
             icon: const Icon(Icons.arrow_back, color: AppColors.textSecondary),
             tooltip: 'Back to list',
           ),
@@ -226,7 +278,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           _toolbarButton(
             icon: Icons.save_outlined,
             label: 'Save',
-            onPressed: provider.isDirty ? () => provider.saveFlow() : null,
+            onPressed: provider.isDirty ? () => _saveDraft(provider) : null,
           ),
           const SizedBox(width: 8),
           // Export button
@@ -528,8 +580,8 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
             ),
 
             if (node.nodeType != DesktopFlowNodeType.done)
-              node.nodeType == DesktopFlowNodeType.dataIterator
-                  // Data Iterator: body / done / failure
+              node.nodeType == DesktopFlowNodeType.dataIterator ||
+                      node.nodeType == DesktopFlowNodeType.repeat
                   ? Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
@@ -688,6 +740,10 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
   String _portSymbol(String label) {
     switch (label) {
+      case 'body':
+        return 'B';
+      case 'done':
+        return 'D';
       case 'success':
       case 'true':
         return String.fromCharCode(0x2713);
@@ -714,7 +770,17 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
     // Calculate midpoint (same logic as EdgePainter)
     const nodeWidth = 170.0;
     const nodeHeight = 80.0;
-    final portOffsetX = _isFailureLabel(edge.label)
+    final loop =
+        fromNode.nodeType == DesktopFlowNodeType.dataIterator ||
+        fromNode.nodeType == DesktopFlowNodeType.repeat;
+    final portOffsetX = loop
+        ? nodeWidth / 2 +
+              (_isFailureLabel(edge.label)
+                  ? 32
+                  : edge.label == 'done'
+                  ? 0
+                  : -32)
+        : _isFailureLabel(edge.label)
         ? nodeWidth / 2 + 16
         : nodeWidth / 2 - 16;
 
@@ -848,10 +914,15 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
       case DesktopFlowNodeType.repeat:
         widgets.add(
+          const Text(
+            'Connect Body to the steps to repeat. Done runs once after the last iteration. Failure handles errors.',
+          ),
+        );
+        widgets.add(
           _configField('Repeat count', (node.repeatCount ?? 3).toString(), (
             val,
           ) {
-            node.repeatCount = int.tryParse(val) ?? 3;
+            node.repeatCount = int.tryParse(val) ?? 0;
             provider.updateNode(node);
           }, isNumber: true),
         );
@@ -4501,7 +4572,8 @@ class _EdgePainter extends CustomPainter {
 
       // Choose start X based on edge label and node type
       double portOffsetX;
-      if (fromNode.nodeType == DesktopFlowNodeType.dataIterator) {
+      if (fromNode.nodeType == DesktopFlowNodeType.dataIterator ||
+          fromNode.nodeType == DesktopFlowNodeType.repeat) {
         final label = edge.label?.toLowerCase();
         if (label == 'body') {
           portOffsetX = bodyPortOffsetX;

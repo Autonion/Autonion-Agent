@@ -37,12 +37,21 @@ void main(List<String> args) async {
       log.info('APP', 'Running with Administrator privileges.');
       final isConfigured = await unlockAdmin.isUnlockServiceConfigured();
       if (!isConfigured) {
-        log.info('APP', 'Elevated run: configuring Autonion Unlock Helper service...');
+        log.info(
+          'APP',
+          'Elevated run: configuring Autonion Unlock Helper service...',
+        );
         final ok = await unlockAdmin.setupUnlockService();
         if (ok) {
-          log.info('APP', 'Autonion Unlock Helper service configured successfully.');
+          log.info(
+            'APP',
+            'Autonion Unlock Helper service configured successfully.',
+          );
         } else {
-          log.warn('APP', 'Autonion Unlock Helper service auto-configuration failed.');
+          log.warn(
+            'APP',
+            'Autonion Unlock Helper service auto-configuration failed.',
+          );
         }
       }
     }
@@ -171,7 +180,10 @@ Future<void> _syncPreloginUnlockFlowsDirect(LoggingService log) async {
 
       var provisionedFlow = false;
       for (final node in unlockNodes) {
-        final password = await credentials.getUnlockPassword(node.id);
+        final password = await credentials.getUnlockPassword(
+          node.id,
+          flowId: flow.id,
+        );
         if (password == null || password.isEmpty) continue;
 
         try {

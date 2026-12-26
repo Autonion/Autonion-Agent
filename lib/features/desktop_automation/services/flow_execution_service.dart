@@ -258,6 +258,19 @@ class FlowExecutionService extends ChangeNotifier {
       if (startNode == null) {
         throw FlowExecutionException('Flow has no Start node');
       }
+      // Diagnose missing loop ports before reporting the actions they orphan.
+      for (final loop in flow.nodes) {
+        if (loop.nodeType == DesktopFlowNodeType.dataIterator ||
+            loop.nodeType == DesktopFlowNodeType.repeat) {
+          final body = _loopBody(loop, flow);
+          final done = _loopDone(loop, flow);
+          if (body == null || body.id == loop.id || body.id == done?.id) {
+            throw FlowExecutionException(
+              'Connect the ${loop.nodeType.displayName} Body output to its actions.',
+            );
+          }
+        }
+      }
       final unreachableNodes = _unreachableActionNodes(flow, startNode.id);
       if (unreachableNodes.isNotEmpty) {
         final labels = unreachableNodes
@@ -312,6 +325,7 @@ class FlowExecutionService extends ChangeNotifier {
             ),
           );
 
+          _checkStopped();
           if (!isTraversalHandled) {
             try {
               await _executeNode(currentNode, flow);
@@ -352,57 +366,24 @@ class FlowExecutionService extends ChangeNotifier {
           }
         }
 
-        // Follow the outgoing edge(s) to the next node
-        final nextNodes = flow.nextNodes(currentNode.id);
-        if (nextNodes.isEmpty &&
-            currentNode.nodeType != DesktopFlowNodeType.dataIterator) {
-          _log.info('FlowExec', 'No outgoing edges — flow complete');
-          break;
-        }
-
-        // For conditional nodes, pick the right branch
+        _checkStopped();
+        DesktopFlowNode? next;
         if (currentNode.nodeType == DesktopFlowNodeType.conditional) {
-          currentNode = await _resolveConditionalBranch(currentNode, flow);
-        } else if (currentNode.nodeType == DesktopFlowNodeType.dataIterator) {
+          next = await _resolveConditionalBranch(currentNode, flow);
+        } else if (currentNode.nodeType == DesktopFlowNodeType.dataIterator ||
+            currentNode.nodeType == DesktopFlowNodeType.repeat) {
           try {
-            await executeDataIterator(
-              currentNode,
-              flow,
-              onProgress: onProgress,
-            );
+            next = await _runLoop(currentNode, flow, onProgress);
           } catch (error) {
-            if (_stopRequested) throw FlowExecutionException('Stopped by user');
-            final failure = _resolveFailureBranch(currentNode, flow);
-            if (failure == null) rethrow;
-            currentNode = failure;
-            continue;
+            _checkStopped();
+            next = _resolveFailureBranch(currentNode, flow);
+            if (next == null) rethrow;
           }
-          final next = _resolveLabeledBranch(currentNode, flow, const ['done']);
-          if (next == null) break;
-          currentNode = next;
         } else {
-          // For repeat nodes, handle looping
-          if (currentNode.nodeType == DesktopFlowNodeType.repeat) {
-            final repeatTarget = nextNodes.first;
-            final count = currentNode.repeatCount ?? 1;
-            for (int i = 0; i < count && !_stopRequested; i++) {
-              _log.info('FlowExec', 'Repeat iteration ${i + 1}/$count');
-              // Re-execute the downstream chain from repeatTarget
-              // For now, just execute the next node N times
-              await _executeNode(repeatTarget, flow);
-            }
-            // After repeat, follow edges from the repeat node
-            // Skip the first (which was the repeat body)
-            if (nextNodes.length > 1) {
-              currentNode = nextNodes[1];
-            } else {
-              break;
-            }
-          } else {
-            currentNode =
-                _resolveSuccessBranch(currentNode, flow) ?? nextNodes.first;
-          }
+          next = _resolveSuccessBranch(currentNode, flow);
         }
+        if (next == null) break;
+        currentNode = next;
 
         // Per-node settle delay (defaults to 200ms if not configured)
         final settleMs = stepNode.settleDelayMs ?? 200;
@@ -534,8 +515,9 @@ class FlowExecutionService extends ChangeNotifier {
       _stopRequested = true;
       _revokeSwipe();
       final active = _browserSwipe;
-      if (active != null)
+      if (active != null) {
         unawaited(_cancelBrowserSwipe(active.id, active.target));
+      }
       if (_nativeScrollActive && _nativeScrollStop == null) {
         // The bridge worker consumes commands sequentially. A queued cancel
         // command cannot interrupt its input loop; terminate the worker so no
@@ -631,7 +613,7 @@ class FlowExecutionService extends ChangeNotifier {
         break;
 
       case DesktopFlowNodeType.unlock:
-        await _executeUnlock(node);
+        await _executeUnlock(node, flow.id);
         break;
 
       case DesktopFlowNodeType.dataIterator:
@@ -670,6 +652,7 @@ class FlowExecutionService extends ChangeNotifier {
   ) {
     for (final edge in flow.outgoingEdges(node.id)) {
       final label = edge.label?.toLowerCase();
+      if (edge.id == node.onFailureEdgeId) continue;
       if (label != null && labels.contains(label)) {
         final target = flow.findNode(edge.toNodeId);
         if (target != null) return target;
@@ -683,7 +666,8 @@ class FlowExecutionService extends ChangeNotifier {
     DesktopFlow flow,
   ) {
     for (final edge in flow.outgoingEdges(node.id)) {
-      if (edge.label == null || edge.label!.isEmpty) {
+      if (edge.id != node.onFailureEdgeId &&
+          (edge.label == null || edge.label!.isEmpty)) {
         final target = flow.findNode(edge.toNodeId);
         if (target != null) return target;
       }
@@ -972,6 +956,15 @@ class FlowExecutionService extends ChangeNotifier {
     return double.tryParse(value?.toString() ?? '') ?? 0;
   }
 
+  void _checkStopped() {
+    if (_stopRequested) throw const FlowExecutionException('Stopped by user');
+  }
+
+  Future<Map<String, dynamic>> _dispatchInput(DesktopAction action) {
+    _checkStopped();
+    return _input.execute(action);
+  }
+
   Future<void> _delayInterruptibly(Duration duration) async {
     final end = DateTime.now().add(duration);
     while (!_stopRequested) {
@@ -993,7 +986,7 @@ class FlowExecutionService extends ChangeNotifier {
       return;
     }
     final targetParams = await _resolveTarget(node.target);
-    await _input.execute(
+    await _dispatchInput(
       DesktopAction(
         type: clickType == 'double_click' ? 'click' : clickType,
         x: targetParams['x'] as double?,
@@ -1006,7 +999,7 @@ class FlowExecutionService extends ChangeNotifier {
     // For double-click, click twice quickly
     if (clickType == 'double_click') {
       await _delayInterruptibly(const Duration(milliseconds: 50));
-      await _input.execute(
+      await _dispatchInput(
         DesktopAction(
           type: 'click',
           x: targetParams['x'] as double?,
@@ -1054,7 +1047,7 @@ class FlowExecutionService extends ChangeNotifier {
     final rawText = node.text ?? '';
     final resolvedText = _substituteContextVariables(rawText);
 
-    await _input.execute(
+    await _dispatchInput(
       DesktopAction(type: 'type', text: resolvedText, replace: true),
     );
 
@@ -1063,7 +1056,7 @@ class FlowExecutionService extends ChangeNotifier {
     if (postAction != null && postAction != 'none' && postAction.isNotEmpty) {
       await _delayInterruptibly(const Duration(milliseconds: 100));
       _log.info('FlowExec', 'TypeText: post-action "$postAction"');
-      await _input.execute(DesktopAction(type: 'hotkey', keys: [postAction]));
+      await _dispatchInput(DesktopAction(type: 'hotkey', keys: [postAction]));
     }
   }
 
@@ -1082,7 +1075,7 @@ class FlowExecutionService extends ChangeNotifier {
   }
 
   Future<void> _clickTarget(Map<String, dynamic> targetParams) {
-    return _input.execute(
+    return _dispatchInput(
       DesktopAction(
         type: 'click',
         x: targetParams['x'] as double?,
@@ -1104,14 +1097,14 @@ class FlowExecutionService extends ChangeNotifier {
 
       switch (config.action) {
         case KeyboardActionType.press:
-          await _input.execute(
+          await _dispatchInput(
             DesktopAction(type: 'hotkey', keys: config.keys),
           );
           break;
 
         case KeyboardActionType.hold:
           // Hold is a press with extended duration
-          await _input.execute(
+          await _dispatchInput(
             DesktopAction(
               type: 'hotkey',
               keys: config.keys,
@@ -1122,7 +1115,7 @@ class FlowExecutionService extends ChangeNotifier {
 
         case KeyboardActionType.release:
           // Release previously held keys
-          await _input.execute(
+          await _dispatchInput(
             DesktopAction(type: 'hotkey', keys: config.keys),
           );
           break;
@@ -1131,7 +1124,7 @@ class FlowExecutionService extends ChangeNotifier {
           // Type each key as an individual keystroke
           for (final key in config.keys) {
             if (_stopRequested) break;
-            await _input.execute(DesktopAction(type: 'hotkey', keys: [key]));
+            await _dispatchInput(DesktopAction(type: 'hotkey', keys: [key]));
             await _delayInterruptibly(const Duration(milliseconds: 50));
           }
           break;
@@ -1154,7 +1147,7 @@ class FlowExecutionService extends ChangeNotifier {
     }
 
     try {
-      await _input.execute(
+      await _dispatchInput(
         DesktopAction(type: 'launch_app', appName: app, appPath: appPath),
       );
     } catch (e) {
@@ -1163,7 +1156,7 @@ class FlowExecutionService extends ChangeNotifier {
         'FlowExec',
         'Direct app launch failed, falling back to search: $e',
       );
-      await _input.execute(DesktopAction(type: 'launch_app', appName: app));
+      await _dispatchInput(DesktopAction(type: 'launch_app', appName: app));
     }
 
     _preferLastLaunchedApp = true;
@@ -1184,7 +1177,7 @@ class FlowExecutionService extends ChangeNotifier {
   }
 
   Future<void> _executeScreenshot() async {
-    await _input.execute(const DesktopAction(type: 'take_screenshot'));
+    await _dispatchInput(const DesktopAction(type: 'take_screenshot'));
     _log.info('FlowExec', 'Screenshot captured via Python bridge');
   }
 
@@ -1255,7 +1248,7 @@ class FlowExecutionService extends ChangeNotifier {
     _nativeScrollActive = true;
     try {
       if (_stopRequested) throw FlowExecutionException('Stopped by user');
-      result = await _input.execute(
+      result = await _dispatchInput(
         DesktopAction(
           type: 'scroll',
           targetIndex: target['targetIndex'] as int?,
@@ -1558,7 +1551,7 @@ class FlowExecutionService extends ChangeNotifier {
     final permit = Directory.systemTemp.createTempSync('autonion_swipe_');
     _swipePermit = permit;
     try {
-      await _input.execute(
+      await _dispatchInput(
         DesktopAction(
           type: switch (node.swipeMode) {
             'touch' => 'touch_swipe',
@@ -1589,6 +1582,11 @@ class FlowExecutionService extends ChangeNotifier {
     DesktopFlow flow,
   ) async {
     final outEdges = flow.outgoingEdges(condNode.id);
+    if (outEdges.isEmpty) {
+      throw FlowExecutionException(
+        'Conditional "${condNode.label}" has no branches.',
+      );
+    }
     final conditionMet = await _evaluateCondition(condNode);
 
     DesktopFlowEdge? trueEdge;
@@ -1599,8 +1597,13 @@ class FlowExecutionService extends ChangeNotifier {
       if (label == 'false' || label == 'failure') falseEdge = edge;
     }
 
-    trueEdge ??= outEdges.isNotEmpty ? outEdges.first : null;
-    falseEdge ??= outEdges.length > 1 ? outEdges[1] : null;
+    final legacy = outEdges
+        .where(
+          (e) => (e.label ?? '').isEmpty && e.id != condNode.onFailureEdgeId,
+        )
+        .iterator;
+    if (trueEdge == null && legacy.moveNext()) trueEdge = legacy.current;
+    if (falseEdge == null && legacy.moveNext()) falseEdge = legacy.current;
 
     final targetEdge = conditionMet ? trueEdge : falseEdge;
     if (targetEdge == null) {
@@ -1745,7 +1748,7 @@ class FlowExecutionService extends ChangeNotifier {
             'Visual Trigger: Match coordinates unavailable',
           );
         }
-        await _input.execute(
+        await _dispatchInput(
           DesktopAction(
             type: action,
             x: matchX,
@@ -1866,7 +1869,7 @@ class FlowExecutionService extends ChangeNotifier {
               '${params['y'] != null ? ', ${params['y']!.toStringAsFixed(0)}' : ''})'
               ' from ${matches.length} candidates',
         );
-        await _input.execute(
+        await _dispatchInput(
           DesktopAction(
             type: 'click',
             x: params['x'] as double?,
@@ -2019,8 +2022,11 @@ class FlowExecutionService extends ChangeNotifier {
   //  UNLOCK NODE
   // ═══════════════════════════════════════════════════════════════
 
-  Future<void> _executeUnlock(DesktopFlowNode node) async {
-    final password = await _credentials.getUnlockPassword(node.id);
+  Future<void> _executeUnlock(DesktopFlowNode node, String flowId) async {
+    final password = await _credentials.getUnlockPassword(
+      node.id,
+      flowId: flowId,
+    );
     if (password == null || password.isEmpty) {
       throw FlowExecutionException(
         'No unlock password configured for node "${node.label}"',
@@ -2031,6 +2037,7 @@ class FlowExecutionService extends ChangeNotifier {
 
     // sendCommand returns response['data'] on success, throws
     // PythonBridgeException on failure — no need to check 'success' key.
+    _checkStopped();
     await _bridge.sendCommand('unlock_desktop', {'password': password});
 
     _log.info('FlowExec', 'Unlock command completed');
@@ -2108,9 +2115,7 @@ class FlowExecutionService extends ChangeNotifier {
     if (config.delayBetweenMs < 0) {
       throw FlowExecutionException('Iterator delay cannot be negative.');
     }
-    final body =
-        _resolveLabeledBranch(node, flow, const ['body']) ??
-        _resolveSuccessBranch(node, flow); // legacy success-as-body flows
+    final body = _loopBody(node, flow);
     final done = _resolveLabeledBranch(node, flow, const ['done']);
     if (body == null || body.id == node.id || body.id == done?.id) {
       throw FlowExecutionException(
@@ -2179,7 +2184,7 @@ class FlowExecutionService extends ChangeNotifier {
                   'Iterator item has no click position.',
                 );
               }
-              await _input.execute(
+              await _dispatchInput(
                 DesktopAction(
                   type: 'click',
                   x: x,
@@ -2232,6 +2237,59 @@ class FlowExecutionService extends ChangeNotifier {
     }
   }
 
+  DesktopFlowNode? _loopBody(DesktopFlowNode loop, DesktopFlow flow) =>
+      _resolveLabeledBranch(loop, flow, const ['body']) ??
+      _resolveSuccessBranch(loop, flow);
+
+  DesktopFlowNode? _loopDone(DesktopFlowNode loop, DesktopFlow flow) {
+    final done = _resolveLabeledBranch(loop, flow, const ['done']);
+    if (done != null || loop.nodeType != DesktopFlowNodeType.repeat) {
+      return done;
+    }
+    // Legacy Repeat graphs could use two unlabeled edges, body then exit.
+    final edges = flow
+        .outgoingEdges(loop.id)
+        .where((e) => (e.label ?? '').isEmpty && e.id != loop.onFailureEdgeId)
+        .toList();
+    return edges.length > 1 ? flow.findNode(edges[1].toNodeId) : null;
+  }
+
+  final _activeLoops = <String>{};
+  Future<DesktopFlowNode?> _runLoop(
+    DesktopFlowNode loop,
+    DesktopFlow flow,
+    void Function(FlowStepProgress)? onProgress,
+  ) async {
+    if (!_activeLoops.add(loop.id)) {
+      final kind = loop.nodeType == DesktopFlowNodeType.dataIterator
+          ? 'iterator'
+          : 'Repeat';
+      throw FlowExecutionException('Recursive $kind cycle at ${loop.label}');
+    }
+    try {
+      final done = _loopDone(loop, flow);
+      if (loop.nodeType == DesktopFlowNodeType.dataIterator) {
+        await executeDataIterator(loop, flow, onProgress: onProgress);
+      } else {
+        final count = loop.repeatCount ?? 1;
+        final body = _loopBody(loop, flow);
+        if (body == null || count < 1) {
+          throw const FlowExecutionException(
+            'Repeat requires a Body and a positive count.',
+          );
+        }
+        for (var n = 0; n < count; n++) {
+          _checkStopped();
+          await _executeIteratorBody(body, loop, done, flow, onProgress);
+        }
+      }
+      _checkStopped();
+      return done;
+    } finally {
+      _activeLoops.remove(loop.id);
+    }
+  }
+
   Future<void> _executeIteratorBody(
     DesktopFlowNode first,
     DesktopFlowNode iterator,
@@ -2265,32 +2323,18 @@ class FlowExecutionService extends ChangeNotifier {
       }
       if (!visited.add(current.id)) {
         throw FlowExecutionException(
-          'Cycle inside iterator body at ${current.label}. Connect the body back to its iterator to finish a record.',
+          'Cycle inside ${iterator.nodeType == DesktopFlowNodeType.repeat ? "Repeat" : "iterator"} body at ${current.label}. Connect the body back to its loop.',
         );
       }
       final step = current;
       emitBodyProgress(step, 'step_executing', step.label);
+      _checkStopped();
       try {
         if (step.nodeType == DesktopFlowNodeType.conditional) {
           current = await _resolveConditionalBranch(step, flow);
-        } else if (step.nodeType == DesktopFlowNodeType.dataIterator) {
-          await executeDataIterator(step, flow, onProgress: onProgress);
-          current = _resolveLabeledBranch(step, flow, const ['done']);
-        } else if (step.nodeType == DesktopFlowNodeType.repeat) {
-          final targets = flow.nextNodes(step.id);
-          if (targets.isEmpty) {
-            throw FlowExecutionException('Repeat body is not connected.');
-          }
-          for (var n = 0; n < (step.repeatCount ?? 1) && !_stopRequested; n++) {
-            await _executeIteratorBody(
-              targets.first,
-              step,
-              targets.length > 1 ? targets[1] : done,
-              flow,
-              onProgress,
-            );
-          }
-          current = targets.length > 1 ? targets[1] : null;
+        } else if (step.nodeType == DesktopFlowNodeType.dataIterator ||
+            step.nodeType == DesktopFlowNodeType.repeat) {
+          current = await _runLoop(step, flow, onProgress);
         } else {
           await _executeNode(step, flow);
           emitBodyProgress(
@@ -2301,6 +2345,8 @@ class FlowExecutionService extends ChangeNotifier {
           current = _resolveSuccessBranch(step, flow);
         }
       } catch (error) {
+        _checkStopped();
+        if (step.nodeType == DesktopFlowNodeType.conditional) rethrow;
         final failure = _resolveFailureBranch(step, flow);
         if (failure == null) rethrow;
         current = failure;
