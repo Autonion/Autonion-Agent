@@ -207,6 +207,18 @@ class DesktopAgent:
         self.last_target_window_info = window
         self.send_response(command.get("id"), success=True, data=result)
 
+    def _require_input_focus(self, focus_id):
+        # Check the actual control again at dispatch, after the Dart-side scan.
+        if not focus_id:
+            return
+        control = self.node_cache.get(focus_id)
+        hwnd = self.active_window_info.get("handle") or self.active_window_info.get("hwnd")
+        if (control is None or not self._safe_attr(control, "HasKeyboardFocus", False)
+                or not self._safe_attr(control, "IsEnabled", False)
+                or self._safe_attr(control, "IsOffscreen", True)
+                or (hwnd and not self._is_foreground_window(hwnd))):
+            raise RuntimeError("Selected input field lost focus. Typing stopped.")
+
     def handle_execute_action(self, command):
         payload = command.get("payload", {})
         action_type = payload.get("type")
@@ -227,13 +239,19 @@ class DesktopAgent:
                 if self._has_start_target(payload):
                     self._click(payload, clicks=1, button="left")
                     time.sleep(0.1)
+                if payload.get("requiredFocusId"):
+                    self._require_input_focus(payload["requiredFocusId"])
                 if payload.get("replace"):
                     pyautogui.hotkey("ctrl", "a")
                     time.sleep(0.05)
+                    if payload.get("requiredFocusId"):
+                        self._require_input_focus(payload["requiredFocusId"])
                 self._type_text(str(payload.get("text") or ""))
             elif action_type == "scroll":
                 action_result = self._scroll(payload)
             elif action_type == "hotkey":
+                if payload.get("requiredFocusId"):
+                    self._require_input_focus(payload["requiredFocusId"])
                 keys = payload.get("keys") or []
                 if not keys:
                     raise ValueError("hotkey requires keys")
@@ -1191,9 +1209,13 @@ class DesktopAgent:
 
                     name = self._truncate(self._safe_attr(control, "Name", ""))
                     value = ""
+                    # Plain documents, static text and focused buttons are not inputs.
+                    editable = control_type == auto.ControlType.EditControl
                     try:
                         value_pattern = control.GetValuePattern()
                         if value_pattern:
+                            if is_focusable:
+                                editable = not value_pattern.IsReadOnly
                             value = self._truncate(value_pattern.Value)
                     except Exception:
                         pass
@@ -1241,6 +1263,7 @@ class DesktopAgent:
                             },
                             "isClickable": is_clickable,
                             "isKeyboardFocusable": is_focusable,
+                            "isEditable": editable,
                             "isEnabled": bool(self._safe_attr(control, "IsEnabled", True)),
                             "isFocused": bool(self._safe_attr(control, "HasKeyboardFocus", False)),
                             "isOffscreen": bool(self._safe_attr(control, "IsOffscreen", False)),
@@ -3173,15 +3196,21 @@ class DesktopAgent:
                 screen_img = np.array(screenshot)
                 screen_img = cv2.cvtColor(screen_img, cv2.COLOR_BGRA2BGR)
 
-            # Optionally crop to search region
+            # MSS returns pixels relative to the virtual desktop. UIA, flow
+            # search regions and clicks use absolute screen coordinates.
+            rx, ry = monitor["left"], monitor["top"]
             if search_region:
-                rx = search_region.get("x", 0)
-                ry = search_region.get("y", 0)
-                rw = search_region.get("width", screen_img.shape[1])
-                rh = search_region.get("height", screen_img.shape[0])
-                screen_img = screen_img[ry:ry+rh, rx:rx+rw]
-            else:
-                rx, ry = 0, 0
+                height, width = screen_img.shape[:2]
+                x = int(search_region.get("x", rx)) - rx
+                y = int(search_region.get("y", ry)) - ry
+                right = min(width, x + int(search_region.get("width", width)))
+                bottom = min(height, y + int(search_region.get("height", height)))
+                x, y = max(0, x), max(0, y)
+                if right <= x or bottom <= y:
+                    raise ValueError("Visual search region is outside the desktop or empty")
+                screen_img = screen_img[y:bottom, x:right]
+                rx += x
+                ry += y
 
             # Load template
             if not os.path.exists(template_path):
@@ -3195,6 +3224,8 @@ class DesktopAgent:
                                    error=f"Failed to read template: {template_path}")
                 return
 
+            if any(t > s for t, s in zip(template.shape[:2], screen_img.shape[:2])):
+                raise ValueError("Visual template is larger than the search region")
             # Run template matching
             result = cv2.matchTemplate(screen_img, template, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(result)

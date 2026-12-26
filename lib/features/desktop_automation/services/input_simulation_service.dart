@@ -29,6 +29,8 @@ class InputSimulationService {
 
     final result = await _bridge.sendCommand('execute_action', {
       'type': action.type,
+      if (action.requiredFocusId != null)
+        'requiredFocusId': action.requiredFocusId,
       if (action.swipePermit != null) 'swipePermit': action.swipePermit,
       'targetIndex': action.targetIndex,
       'targetStableId': action.targetStableId,

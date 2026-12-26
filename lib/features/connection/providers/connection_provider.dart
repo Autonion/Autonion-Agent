@@ -1747,13 +1747,30 @@ RULES:
 
     try {
       final flowExec = getIt<FlowExecutionService>();
+      // Older clients identify the flow only. When supplied, a run ID
+      // also prevents a delayed Stop from cancelling a newer invocation.
+      final runId = command['runId']?.toString();
       if (flowExec.isRunning) {
+        if (flowId.isEmpty ||
+            flowExec.currentFlowId != flowId ||
+            (runId != null && runId != flowExec.currentRunId)) {
+          _sendFlowResponse(
+            transactionId,
+            flowId,
+            'failed',
+            'The requested flow or run is not active.',
+            isFinal: true,
+          );
+          return;
+        }
         flowExec.stopFlow();
         _sendFlowResponse(
           transactionId,
           flowId,
           'stopped',
           'Flow stopped by user.',
+          isFinal: true,
+          runId: flowExec.currentRunId,
         );
       } else {
         _sendFlowResponse(
@@ -1761,11 +1778,18 @@ RULES:
           flowId,
           'stopped',
           'No flow is currently running.',
+          isFinal: true,
         );
       }
     } catch (e) {
       _log.error('CMD', 'Flow stop error: $e');
-      _sendFlowResponse(transactionId, flowId, 'failed', 'Error: $e');
+      _sendFlowResponse(
+        transactionId,
+        flowId,
+        'failed',
+        'Error: $e',
+        isFinal: true,
+      );
     }
   }
 
@@ -1776,7 +1800,13 @@ RULES:
     final flowId = command['flowId']?.toString() ?? '';
 
     if (flowId.isEmpty) {
-      _sendFlowResponse(transactionId, flowId, 'failed', 'No flowId provided');
+      _sendFlowResponse(
+        transactionId,
+        flowId,
+        'failed',
+        'No flowId provided',
+        isFinal: true,
+      );
       return;
     }
 
@@ -1792,6 +1822,7 @@ RULES:
           flowId,
           'failed',
           'Another flow is already running',
+          isFinal: true,
         );
         return;
       }
@@ -1805,20 +1836,19 @@ RULES:
           flowId,
           'failed',
           'Flow not found: $flowId',
+          isFinal: true,
         );
         return;
       }
 
-      _sendFlowResponse(
-        transactionId,
-        flowId,
-        'started',
-        'Running flow: ${flow.name}',
-      );
-
+      String? runId;
       final result = await execution.executeFlow(
         flow,
         onProgress: (progress) {
+          runId ??= execution.currentRunId;
+          if (progress.status == 'completed' || progress.status == 'failed') {
+            return;
+          }
           _sendFlowResponse(
             transactionId,
             flowId,
@@ -1827,6 +1857,7 @@ RULES:
             step: progress.currentStep,
             total: progress.totalSteps,
             nodeLabel: progress.nodeLabel,
+            runId: runId,
           );
         },
       );
@@ -1839,6 +1870,7 @@ RULES:
             ? 'Flow completed (${result.stepsExecuted} steps, ${result.elapsed.inMilliseconds}ms)'
             : 'Flow failed: ${result.errorMessage}',
         step: result.stepsExecuted,
+        runId: runId,
         isFinal: true,
       );
     } catch (e) {
@@ -1922,9 +1954,11 @@ RULES:
 
     try {
       final storage = getIt<FlowStorageService>();
+      String? warning;
       final flow = await storage.createFlowFromActionHistory(
         flowName,
         actionHistory,
+        onWarning: (message) => warning = message,
       );
 
       if (flow != null) {
@@ -1932,13 +1966,15 @@ RULES:
         _sendPromptResponse(
           transactionId,
           'completed',
-          'Flow "${flow.name}" saved successfully!',
+          warning != null
+              ? 'Flow "${flow.name}" saved. $warning'
+              : 'Flow "${flow.name}" saved successfully!',
         );
       } else {
         _sendPromptResponse(
           transactionId,
           'failed',
-          'Failed to create flow from actions.',
+          'Could not save the flow. Check for completed, supported actions.',
         );
       }
     } catch (e) {
@@ -1956,11 +1992,13 @@ RULES:
     int? step,
     int? total,
     String? nodeLabel,
+    String? runId,
     bool isFinal = false,
   }) {
     if (transactionId.isEmpty) return;
     _ws.broadcastEvent({
       'type': 'flow_trigger_response',
+      if (runId != null) 'runId': runId,
       'transactionId': transactionId,
       'flowId': flowId,
       'status': status,

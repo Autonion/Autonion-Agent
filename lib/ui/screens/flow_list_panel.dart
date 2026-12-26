@@ -74,7 +74,15 @@ class FlowListPanel extends StatelessWidget {
         const Spacer(),
         // Import Flow button
         OutlinedButton.icon(
-          onPressed: () => provider.importFlow(),
+          onPressed: () => provider.importFlow(
+            onError: (message) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Import failed. $message')),
+                );
+              }
+            },
+          ),
           icon: const Icon(Icons.file_download_outlined, size: 18),
           label: const Text('Import'),
           style: OutlinedButton.styleFrom(

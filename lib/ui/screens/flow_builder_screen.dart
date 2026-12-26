@@ -914,18 +914,38 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
       case DesktopFlowNodeType.repeat:
         widgets.add(
-          const Text(
-            'Connect Body to the steps to repeat. Done runs once after the last iteration. Failure handles errors.',
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text(
+              'Repeat until stopped',
+              style: TextStyle(color: AppColors.textPrimary, fontSize: 13),
+            ),
+            subtitle: Text(
+              node.repeatUntilStopped
+                  ? 'Body keeps running until you press Stop. Stop ends the flow without running Done. Failure handles errors.'
+                  : 'Body runs the selected number of times. Done runs once afterwards. Failure handles errors.',
+              style: const TextStyle(
+                color: AppColors.textSecondary,
+                fontSize: 12,
+              ),
+            ),
+            value: node.repeatUntilStopped,
+            onChanged: (value) {
+              node.repeatUntilStopped = value;
+              provider.updateNode(node);
+            },
           ),
         );
-        widgets.add(
-          _configField('Repeat count', (node.repeatCount ?? 3).toString(), (
-            val,
-          ) {
-            node.repeatCount = int.tryParse(val) ?? 0;
-            provider.updateNode(node);
-          }, isNumber: true),
-        );
+        if (!node.repeatUntilStopped) {
+          widgets.add(
+            _configField('Repeat count', (node.repeatCount ?? 1).toString(), (
+              val,
+            ) {
+              node.repeatCount = int.tryParse(val) ?? 0;
+              provider.updateNode(node);
+            }, isNumber: true),
+          );
+        }
         break;
 
       case DesktopFlowNodeType.conditional:
@@ -966,7 +986,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           SwitchListTile(
             value: node.autoDetectInput,
             contentPadding: EdgeInsets.zero,
-            activeColor: AppColors.primary,
+            activeThumbColor: AppColors.primary,
             title: const Text(
               'Auto detect input field',
               style: TextStyle(color: AppColors.textPrimary, fontSize: 13),
@@ -979,9 +999,32 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         _buildTargetSection(
           provider,
           node,
-          title: node.autoDetectInput ? 'LIMIT / FALLBACK AREA' : 'TARGET',
+          title: node.autoDetectInput ? 'LIMIT TO FIELD OR AREA' : 'TARGET',
         ),
         const SizedBox(height: 12),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text(
+            'Replace existing text',
+            style: TextStyle(color: AppColors.textPrimary, fontSize: 13),
+          ),
+          subtitle: Text(
+            node.replaceText
+                ? 'Select all before typing'
+                : node.target?.mode == UITargetMode.browserDom
+                ? 'Append to the field'
+                : 'Insert at the cursor',
+            style: const TextStyle(
+              color: AppColors.textSecondary,
+              fontSize: 12,
+            ),
+          ),
+          value: node.replaceText,
+          onChanged: (value) {
+            node.replaceText = value;
+            provider.updateNode(node);
+          },
+        ),
         _configField('Text to type', node.text ?? '', (val) {
           node.text = val;
           provider.updateNode(node);
@@ -2600,6 +2643,11 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
             hintText: 'e.g. btn_save_document',
           ),
         ] else if (mode == UITargetMode.uiaAttribute) ...[
+          if (target?.hasAnyAttribute != true)
+            const Text(
+              'Pick an element or enter at least one attribute.',
+              style: TextStyle(color: AppColors.warning, fontSize: 12),
+            ),
           _configField('Name (contains)', target?.name ?? '', (val) {
             node.target = UITargetSelector.fromAttributes(
               name: val.isNotEmpty ? val : null,

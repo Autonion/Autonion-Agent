@@ -241,7 +241,10 @@ class FlowStorageService {
   }
 
   /// Import a flow from a JSON file. Assigns a new ID to avoid collisions.
-  Future<DesktopFlow?> importFlowFromFile(String filePath) async {
+  Future<DesktopFlow?> importFlowFromFile(
+    String filePath, {
+    void Function(String)? onError,
+  }) async {
     await _ensureInitialized();
 
     try {
@@ -262,6 +265,7 @@ class FlowStorageService {
       return newFlow;
     } catch (e) {
       _log.error('FlowStorage', 'Failed to import flow: $e');
+      onError?.call(e is FormatException ? e.message : 'Invalid flow file.');
       return null;
     }
   }
@@ -272,8 +276,9 @@ class FlowStorageService {
   /// into a proper DesktopFlow with auto-layout and edge wiring.
   Future<DesktopFlow?> createFlowFromActionHistory(
     String flowName,
-    List<Map<String, dynamic>> actionHistory,
-  ) async {
+    List<Map<String, dynamic>> actionHistory, {
+    void Function(String)? onWarning,
+  }) async {
     await _ensureInitialized();
 
     try {
@@ -297,7 +302,11 @@ class FlowStorageService {
       // The AI uses hotkey+type+hotkey sequences to launch apps and
       // type+hotkey sequences to enter commands. These are fragile as
       // individual flow nodes — merge them into purpose-built node types.
-      final mergedActions = _preprocessActionHistory(actionHistory);
+      var skipped = 0;
+      final mergedActions = _preprocessActionHistory(
+        actionHistory,
+        () => skipped++,
+      );
 
       String previousNodeId = startNode.id;
       int actionIndex = 0;
@@ -335,6 +344,11 @@ class FlowStorageService {
         actionIndex++;
       }
 
+      if (actionIndex == 0) {
+        _log.warn('FlowStorage', 'No completed actions could be saved.');
+        return null;
+      }
+
       // ── Done node ──
       final doneNode = DesktopFlowNode(
         nodeType: DesktopFlowNodeType.done,
@@ -350,9 +364,14 @@ class FlowStorageService {
         ),
       );
 
+      final warning =
+          'Review before running. Skipped $skipped failed or unconfirmed action(s).';
+      if (skipped > 0) onWarning?.call(warning);
       final flow = DesktopFlow(
         name: flowName,
-        description: 'Generated from AI prompt execution',
+        description: skipped == 0
+            ? 'Generated from AI prompt execution'
+            : warning,
         nodes: nodes,
         edges: edges,
         tags: ['ai-generated'],
@@ -427,6 +446,7 @@ class FlowStorageService {
           // preserve that behaviour — UIA auto-detection would scan for
           // standard edit controls and potentially click an unrelated field.
           autoDetectInput: typeTarget != null,
+          replaceText: actionMap['replace'] == true,
           postAction: _nonEmpty(actionMap['_postAction']),
           settleDelayMs: settleDelayMs,
         );
@@ -619,20 +639,49 @@ class FlowStorageService {
   ///    Merged into a single `type` action with `_postAction` metadata.
   List<Map<String, dynamic>> _preprocessActionHistory(
     List<Map<String, dynamic>> raw,
+    void Function() onSkipped,
   ) {
-    // First, extract only actionable entries (with an action map and valid type).
+    // Older clients sent bare actions. For histories carrying outcomes, avoid
+    // replaying failed attempts or steps recorded just before cancellation.
+    final hasResults = raw.any(
+      (entry) => entry['action'] is Map && entry['result'] != null,
+    );
     final actionable = <Map<String, dynamic>>[];
+    final merged = <Map<String, dynamic>>[];
     for (final entry in raw) {
       final actionMap = entry['action'] as Map<String, dynamic>?;
       if (actionMap == null) continue;
       final type = (actionMap['type'] ?? actionMap['action'])?.toString() ?? '';
       if (type.isEmpty) continue;
-      // Skip rejected actions — they never actually executed.
+      if (type == 'done' || type == 'needs_browser') continue;
       final result = entry['result'];
-      if (result is Map && result['status'] == 'rejected') continue;
+      final status = result is Map
+          ? result['status']?.toString().toLowerCase()
+          : null;
+      if (hasResults &&
+          (!const {
+                'executed',
+                'verified',
+                'success',
+                'completed',
+                'ok',
+              }.contains(status) ||
+              (result is Map && result['success'] == false))) {
+        onSkipped();
+        // Do not merge gestures across a failed or cancelled attempt.
+        merged.addAll(_mergeActions(actionable));
+        actionable.clear();
+        continue;
+      }
       actionable.add(entry);
     }
+    merged.addAll(_mergeActions(actionable));
+    return merged;
+  }
 
+  List<Map<String, dynamic>> _mergeActions(
+    List<Map<String, dynamic>> actionable,
+  ) {
     final merged = <Map<String, dynamic>>[];
     int i = 0;
 

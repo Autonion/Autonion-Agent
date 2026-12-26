@@ -389,12 +389,13 @@ class UITargetSelector {
   bool get hasRegion => (width ?? 0) > 0 && (height ?? 0) > 0;
 
   /// Whether at least one UIA attribute is set for matching.
-  bool get hasAnyAttribute =>
-      (name != null && name!.isNotEmpty) ||
-      (role != null && role!.isNotEmpty) ||
-      (automationId != null && automationId!.isNotEmpty) ||
-      (className != null && className!.isNotEmpty) ||
-      (controlType != null && controlType!.isNotEmpty);
+  bool get hasAnyAttribute => [
+    name,
+    role,
+    automationId,
+    className,
+    controlType,
+  ].any((value) => value?.trim().isNotEmpty == true);
 
   /// Whether disambiguation hint position data is available.
   bool get hasHint => hintX != null && hintY != null;
@@ -868,6 +869,9 @@ class DesktopFlowNode {
   /// For typeText: first try to focus an editable UIA field automatically.
   bool autoDetectInput;
 
+  /// Existing Type Text nodes replace text. Recorded actions may insert instead.
+  bool replaceText;
+
   /// For typeText: action to perform after text entry (e.g. 'enter', 'tab').
   /// Null or 'none' means no action.
   String? postAction;
@@ -929,6 +933,9 @@ class DesktopFlowNode {
   /// For repeat: number of iterations.
   int? repeatCount;
 
+  /// Explicit opt-in. Invalid or missing counts never imply endless execution.
+  bool repeatUntilStopped;
+
   /// For conditional: the attribute/value to check.
   /// If the configured condition is true, follow the "true" edge;
   /// otherwise follow the "false" edge.
@@ -984,6 +991,7 @@ class DesktopFlowNode {
     this.target,
     this.text,
     this.autoDetectInput = true,
+    this.replaceText = true,
     this.postAction,
     this.keyboardConfig,
     this.appName,
@@ -1006,6 +1014,7 @@ class DesktopFlowNode {
     this.swipeEndX,
     this.swipeEndY,
     this.repeatCount,
+    this.repeatUntilStopped = false,
     this.conditionOperator,
     this.conditionAttribute,
     this.conditionValue,
@@ -1030,7 +1039,9 @@ class DesktopFlowNode {
       id: json['id'] as String,
       nodeType: DesktopFlowNodeType.values.firstWhere(
         (t) => t.name == json['nodeType'],
-        orElse: () => DesktopFlowNodeType.done,
+        orElse: () => throw FormatException(
+          'Unsupported node type "${json['nodeType']}" at node "${json['id']}". Update Autonion or correct the flow before importing.',
+        ),
       ),
       label: json['label'] as String? ?? '',
       x: _asDouble(json['x']) ?? 0,
@@ -1041,6 +1052,7 @@ class DesktopFlowNode {
           : null,
       text: json['text'] as String?,
       autoDetectInput: json['autoDetectInput'] as bool? ?? true,
+      replaceText: json['replaceText'] as bool? ?? true,
       postAction: json['postAction'] as String?,
       keyboardConfig: json['keyboardConfig'] != null
           ? KeyboardNodeConfig.fromJson(
@@ -1073,6 +1085,7 @@ class DesktopFlowNode {
       swipeEndX: json['swipeEndX'] as int?,
       swipeEndY: json['swipeEndY'] as int?,
       repeatCount: json['repeatCount'] as int?,
+      repeatUntilStopped: json['repeatUntilStopped'] == true,
       conditionOperator: json['conditionOperator'] as String?,
       conditionAttribute: json['conditionAttribute'] as String?,
       conditionValue: json['conditionValue'] as String?,
@@ -1111,6 +1124,7 @@ class DesktopFlowNode {
     if (target != null) 'target': target!.toJson(),
     if (text != null) 'text': text,
     if (!autoDetectInput) 'autoDetectInput': autoDetectInput,
+    if (!replaceText) 'replaceText': false,
     if (postAction != null && postAction != 'none') 'postAction': postAction,
     if (keyboardConfig != null) 'keyboardConfig': keyboardConfig!.toJson(),
     if (appName != null) 'appName': appName,
@@ -1135,6 +1149,7 @@ class DesktopFlowNode {
     if (swipeEndX != null) 'swipeEndX': swipeEndX,
     if (swipeEndY != null) 'swipeEndY': swipeEndY,
     if (repeatCount != null) 'repeatCount': repeatCount,
+    if (repeatUntilStopped) 'repeatUntilStopped': true,
     if (conditionOperator != null) 'conditionOperator': conditionOperator,
     if (conditionAttribute != null) 'conditionAttribute': conditionAttribute,
     if (conditionValue != null) 'conditionValue': conditionValue,
@@ -1210,14 +1225,17 @@ class DesktopFlowNode {
         }
         return '${scrollDirection ?? "down"} ×${scrollAmount ?? 3}';
       case DesktopFlowNodeType.swipe:
-        if (usesBrowserSwipe)
+        if (usesBrowserSwipe) {
           return 'Browser · ${swipeDirection ?? "down"} ${swipeDistance ?? 300}px';
+        }
         if (swipeEndX != null && swipeEndY != null) {
           return '(${swipeStartX ?? 0},${swipeStartY ?? 0}) \u2192 ($swipeEndX,$swipeEndY)';
         }
         return '${swipeDirection ?? "down"} ${swipeDistance ?? 300}px';
       case DesktopFlowNodeType.repeat:
-        return '${repeatCount ?? 1} iterations';
+        return repeatUntilStopped
+            ? 'Until stopped'
+            : '${repeatCount ?? 1} iterations';
       case DesktopFlowNodeType.conditional:
         return _conditionSummary;
       case DesktopFlowNodeType.visualTrigger:
@@ -1249,6 +1267,7 @@ class DesktopFlowNode {
     UITargetSelector? target,
     String? text,
     bool? autoDetectInput,
+    bool? replaceText,
     String? postAction,
     KeyboardNodeConfig? keyboardConfig,
     String? appName,
@@ -1271,6 +1290,7 @@ class DesktopFlowNode {
     int? swipeEndX,
     int? swipeEndY,
     int? repeatCount,
+    bool? repeatUntilStopped,
     String? conditionOperator,
     String? conditionAttribute,
     String? conditionValue,
@@ -1299,6 +1319,7 @@ class DesktopFlowNode {
       target: target ?? this.target,
       text: text ?? this.text,
       autoDetectInput: autoDetectInput ?? this.autoDetectInput,
+      replaceText: replaceText ?? this.replaceText,
       postAction: postAction ?? this.postAction,
       keyboardConfig: keyboardConfig ?? this.keyboardConfig,
       appName: appName ?? this.appName,
@@ -1321,6 +1342,7 @@ class DesktopFlowNode {
       swipeEndX: swipeEndX ?? this.swipeEndX,
       swipeEndY: swipeEndY ?? this.swipeEndY,
       repeatCount: repeatCount ?? this.repeatCount,
+      repeatUntilStopped: repeatUntilStopped ?? this.repeatUntilStopped,
       conditionOperator: conditionOperator ?? this.conditionOperator,
       conditionAttribute: conditionAttribute ?? this.conditionAttribute,
       conditionValue: conditionValue ?? this.conditionValue,
@@ -1542,6 +1564,23 @@ class DesktopFlow {
     'tags': tags,
     'trigger': trigger.toJson(),
   };
+
+  /// Copy the whole graph, including nested browser and window bindings.
+  /// Keep non-finite values intact so node validation can report them.
+  DesktopFlow snapshot() {
+    dynamic copy(dynamic value) {
+      if (value is List) return value.map(copy).toList();
+      if (value is Map) {
+        return <String, dynamic>{
+          for (final entry in value.entries)
+            entry.key as String: copy(entry.value),
+        };
+      }
+      return value;
+    }
+
+    return DesktopFlow.fromJson(copy(toJson()));
+  }
 
   /// Find the start node (there should be exactly one).
   DesktopFlowNode? get startNode {

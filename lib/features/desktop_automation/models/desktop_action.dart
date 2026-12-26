@@ -2,6 +2,9 @@
 class DesktopAction {
   // Runtime-only cancellation token. Never load this from saved actions.
   final String? swipePermit;
+
+  /// Runtime-only identity from the latest accessibility scan.
+  final String? requiredFocusId;
   final String type; // click, type, scroll, hotkey, drag, wait, done
   final int? targetIndex; // The numeric index matching the UIElement ID
   final String? targetStableId; // Stable UIA-derived ID when available
@@ -32,6 +35,7 @@ class DesktopAction {
   const DesktopAction({
     required this.type,
     this.swipePermit,
+    this.requiredFocusId,
     this.targetIndex,
     this.targetStableId,
     this.endTargetIndex,

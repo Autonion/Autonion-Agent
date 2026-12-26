@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Autonion Priority Lab</title>
+<style>
+body { margin: 36px; font: 18px system-ui; color: #173248; background: #f1f7fa }
+main { width:56vw; max-width: 750px }
+h1 {font-size:26px} input,button {font:inherit; padding:10px; border:1px solid #99afbd; border-radius:6px }
+button {cursor:pointer} #stop {background:#b32631;color:white;padding:12px 36px}
+button:disabled {opacity:.5} #state {white-space:pre-line; font:bold 16px/1.55 system-ui}
+#marker{position:absolute;right:0;top:0;background:black}
+</style>
+<img id="marker" src="/marker" alt="Visual check">
+<main><h1>Flow Builder • live checks</h1>
+<input id="sample" value="seed" aria-label="Autonion sample text" autofocus>
+<button id="decoy">Never click</button>
+<p id="state">Starting</p><div id="counts"></div>
+<p><button id="stop" disabled>Stop</button></p>
+<table id="people"><tr><th hidden>ID</th><th>Name</th><th>Team</th><th>Email</th></tr>
+<tr><td hidden>7</td><td>Ada</td><td hidden>Green</td><td>a@example.test</td></tr></table>
+<input id="append" value="first" aria-label="DOM input" />
+</main>
+<script src="/flow-browser.js"></script>
+<script>
+const get=id=>document.getElementById(id);
+const sample=get('sample'), stopButton=get('stop');
+get('marker').style.width=512/devicePixelRatio+'px';
+let wrong=0, loops=0, enters=0, edits=0, dom=false;
+get('decoy').onclick=()=>wrong++;
+onkeydown=e=>{
+ if(e.key==='k'){loops++;e.preventDefault();}
+ if(e.key==='Enter')enters++;
+};
+sample.oninput=()=>{
+ edits++;
+ // The next step must find and focus the input again, not type on the button.
+ if(sample.value==='seed-ok')get('decoy').focus();
+};
+stopButton.onclick=()=>fetch('/stop',{method:'POST'});
+onload=async()=>{
+ const op=FlowBrowser.domOperation;
+ const table=await op('extract',{selector:'#people'});
+ const fields=table.children[0].fields;
+ const fill=await op('fill',{selector:'#append'},{text:' second',replace:false});
+ dom=fields.name==='Ada' && fields.email==='a@example.test' && !fields.id && !fields.team &&
+   fields.column_2===fields.email && fill.status==='verified' && get('append').value==='first second';
+ sample.focus();sample.setSelectionRange(4,4);
+ async function report(){
+   const data={active:document.hasFocus(),focused:document.activeElement===sample,text:sample.value,wrong,loops,enters,edits,dom};
+   get('counts').textContent='Loop passes '+loops+'   •   Unwanted clicks '+wrong+'   •   Enter '+enters;
+   try{
+     const phase=await (await fetch('/report',{method:'POST',body:JSON.stringify(data)})).json();
+     get('state').textContent=phase.message;
+     stopButton.disabled=!phase.running;
+     if(!phase.finished)setTimeout(report,80);
+   }catch{}
+ }
+ report();
+};
+</script>

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -570,9 +569,7 @@ class FlowBuilderProvider extends ChangeNotifier {
     final draft = _currentFlow;
     if (draft == null) return Future.value();
     final revision = _revision;
-    final snapshot = DesktopFlow.fromJson(
-      jsonDecode(jsonEncode(draft.toJson())),
-    );
+    final snapshot = draft.snapshot();
     final task = _writes.then((_) async {
       final previous = await _storage.loadFlow(snapshot.id);
       await _storage.saveFlow(snapshot);
@@ -663,7 +660,7 @@ class FlowBuilderProvider extends ChangeNotifier {
   }
 
   /// Import a flow from a user-chosen JSON file.
-  Future<bool> importFlow() async {
+  Future<bool> importFlow({void Function(String)? onError}) async {
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: 'Import Flow',
       type: FileType.custom,
@@ -676,7 +673,7 @@ class FlowBuilderProvider extends ChangeNotifier {
     final filePath = result.files.single.path;
     if (filePath == null) return false;
 
-    final flow = await _storage.importFlowFromFile(filePath);
+    final flow = await _storage.importFlowFromFile(filePath, onError: onError);
     if (flow != null) {
       await loadFlows();
       notifyListeners();
@@ -703,20 +700,24 @@ class FlowBuilderProvider extends ChangeNotifier {
   Future<void> runFlow() async {
     if (_currentFlow == null || _execution.isRunning) return;
 
+    final draft = _currentFlow!;
     _progressLog.clear();
     _lastResult = null;
     _executingNodeId = null;
-    notifyListeners();
 
-    _lastResult = await _execution.executeFlow(
-      _currentFlow!,
+    final result = await _execution.executeFlow(
+      draft,
       onProgress: (progress) {
+        if (!identical(_currentFlow, draft)) return;
+        // Long-running Repeat nodes keep only a bounded history.
+        if (_progressLog.length >= 1000) _progressLog.removeRange(0, 100);
         _progressLog.add(progress);
         _executingNodeId = progress.nodeId;
         notifyListeners();
       },
     );
 
+    if (identical(_currentFlow, draft)) _lastResult = result;
     _executingNodeId = null;
     notifyListeners();
   }

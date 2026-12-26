@@ -19,6 +19,7 @@ class UIElement {
   final bool isKeyboardFocusable;
   final bool isEnabled;
   final bool isFocused;
+  final bool? isEditable;
   final bool isOffscreen;
   final String? value;
 
@@ -42,6 +43,7 @@ class UIElement {
     this.isKeyboardFocusable = false,
     this.isEnabled = true,
     this.isFocused = false,
+    this.isEditable,
     this.isOffscreen = false,
     this.value,
   });
@@ -67,6 +69,7 @@ class UIElement {
       isKeyboardFocusable: json['isKeyboardFocusable'] as bool? ?? false,
       isEnabled: json['isEnabled'] as bool? ?? true,
       isFocused: json['isFocused'] as bool? ?? false,
+      isEditable: json['isEditable'] as bool?,
       isOffscreen: json['isOffscreen'] as bool? ?? false,
       value: json['value'] as String?,
     );
@@ -92,6 +95,7 @@ class UIElement {
     'isKeyboardFocusable': isKeyboardFocusable,
     'isEnabled': isEnabled,
     'isFocused': isFocused,
+    if (isEditable != null) 'isEditable': isEditable,
     'isOffscreen': isOffscreen,
     'value': value,
   };
