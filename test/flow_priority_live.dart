@@ -192,6 +192,16 @@ void main() {
       expect(extra['records'], 'ABC');
       expect(extra['blocked'], true);
       expect(extra['moved'], closeTo(-50, 1));
+      expect(extra['readonly'], true);
+      expect(extra['ambiguous'], true);
+      expect(extra['selected'], ['A', 'B', 'Cextra']);
+      expect(extra['wrapped'], [
+        ['Solo', 'Item'],
+      ]);
+      expect(extra['visible'], ['shown']);
+      pass(
+        '38 39 42 43 Read-only, explicit rows, wrappers and hidden cells passed',
+      );
       pass('DOM tables, lists, disabled fields and reverse scroll passed');
       Future<void> check(DesktopFlow flow, [String? error]) async {
         final r = await engine.executeFlow(flow);
@@ -203,6 +213,53 @@ void main() {
         }
       }
 
+      final keyboardFile = File('${root.path}/keyboard.json');
+      final keyboard = graph([keyNode('p')], []).toJson();
+      final config = keyboard['nodes'][1]['keyboardConfig'] as Map;
+      config['action'] = 'future_key_action';
+      await keyboardFile.writeAsString(jsonEncode(keyboard));
+      String? importError;
+      expect(
+        await storage.importFlowFromFile(
+          keyboardFile.path,
+          onError: (message) => importError = message,
+        ),
+        isNull,
+      );
+      expect(importError, contains('Unsupported keyboard action'));
+      final target = UITargetSelector.fromAttributes(name: 'Never click');
+      final cases = <DesktopFlowNode, String>{
+        node(DesktopFlowNodeType.conditional, 'rule')
+              ..target = target
+              ..conditionOperator = 'future':
+            'Unsupported condition',
+        node(DesktopFlowNodeType.conditional, 'rule')
+              ..target = target
+              ..conditionOperator = 'name_contains'
+              ..conditionValue = ' ':
+            'nonempty comparison',
+        node(DesktopFlowNodeType.uiDetect, 'rule')
+              ..target = target
+              ..detectAction = 'future':
+            'Unsupported UI Detect',
+        node(DesktopFlowNodeType.delay, 'rule')..delayMs = -1000: 'Delay must',
+      };
+      for (final entry in cases.entries) {
+        final f = graph(
+          [keyNode('v'), entry.key, keyNode('a'), keyNode('b')],
+          [
+            edge('v', 'rule'),
+            edge('rule', 'a', 'success'),
+            edge('rule', 'b', 'failure'),
+          ],
+        );
+        await check(f, entry.value);
+      }
+      expect(input.actions, isEmpty);
+      expect(report['text'], 'seed');
+      expect(report['edits'], 0);
+      expect(report['validPress'], 0);
+      pass('35 36 37 40 41 Invalid imports and rules blocked before input');
       final bad = node(DesktopFlowNodeType.typeText, 't', text: 'wrong')
         ..target = UITargetSelector.fromAttributes(name: 'Never click')
         ..postAction = 'enter';
@@ -288,6 +345,37 @@ void main() {
       expect(snap.success, true);
       await waitFor(() => report['text'] == 'goodaaaacef', 'Draft isolation');
       pass('05  07  Outer Done ran once and edits stayed separate');
+      // A valid old keyboard node can still use the original Press default.
+      config.remove('action');
+      await keyboardFile.writeAsString(jsonEncode(keyboard));
+      final legacy = (await storage.importFlowFromFile(keyboardFile.path))!;
+      await check(legacy);
+      await waitFor(() => report['validPress'] == 1, 'Legacy Press');
+      final validRule = node(DesktopFlowNodeType.conditional, 'condition')
+        ..target = target
+        ..conditionOperator = 'name_contains'
+        ..conditionValue = ' NEVER ';
+      await check(
+        graph(
+          [
+            validRule,
+            node(DesktopFlowNodeType.delay, 'delay')..delayMs = 0,
+            keyNode('p'),
+            keyNode('x'),
+          ],
+          [
+            edge('condition', 'delay', 'true'),
+            edge('condition', 'x', 'false'),
+            edge('delay', 'p'),
+          ],
+        ),
+      );
+      await waitFor(
+        () => report['validPress'] == 2,
+        'Condition and zero delay',
+      );
+      expect(report['text'], 'goodaaaacef');
+      pass('Legacy Press, matching condition and zero delay passed');
       final detect = node(DesktopFlowNodeType.uiDetect, 'detect')
         ..target = UITargetSelector.fromAttributes(name: 'Never click')
         ..detectAction = 'count'
@@ -360,6 +448,18 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 1600));
       expect(report['appearances'], 1);
       beacon = false;
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      final absent = await bridge.sendCommand('observe_flow_target');
+      final elements = (absent['elements'] as List);
+      stdout.writeln(
+        "LAB Hidden beacon observation complete=${absent['observationComplete']} source=${absent['activeWindowSource']} elements=${elements.length}",
+      );
+      expect(elements.where((e) => e['name'] == 'Flow watch beacon'), isEmpty);
+      expect(
+        absent['observationComplete'],
+        true,
+        reason: 'Incomplete foreground observation prevents a reliable re-arm.',
+      );
       await Future<void>.delayed(const Duration(milliseconds: 2200));
       beacon = true;
       await waitFor(() => report['appearances'] == 2, 'Second appearance');
@@ -465,6 +565,7 @@ void main() {
       expect(input.actions.length, stopped);
       expect(report['text'], 'goodaaaacef');
       expect(report['wrong'], 0);
+      expect(report['validPress'], 2);
       expect(report['enters'], 0);
       expect(report['ticks'], 2);
       expect(report['appearances'], 2);

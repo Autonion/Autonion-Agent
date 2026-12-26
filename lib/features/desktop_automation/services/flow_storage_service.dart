@@ -57,6 +57,8 @@ class FlowStorageService {
 
   /// Save a flow to disk. Updates `updatedAt` timestamp.
   Future<void> saveFlow(DesktopFlow flow) async {
+    final invalid = flow.configurationError;
+    if (invalid != null) throw FormatException(invalid);
     await _ensureInitialized();
     flow.updatedAt = DateTime.now();
     final file = File(_flowPath(flow.id));
@@ -235,6 +237,8 @@ class FlowStorageService {
     Future<Uint8List?> Function(String)? replaceTemplate,
   }) async {
     final original = DesktopFlow.fromJson(json);
+    final invalid = original.configurationError;
+    if (invalid != null) throw FormatException(invalid);
     final copy = DesktopFlow(
       name: original.name,
       description: original.description,
@@ -424,6 +428,12 @@ class FlowStorageService {
 
         final thought =
             entry['thought']?.toString() ?? actionMap['thought']?.toString();
+        if (type == 'wait' && (_asDouble(actionMap['durationMs']) ?? -1) < 0) {
+          onWarning?.call(
+            'A recorded delay cannot be negative. Check the wait duration.',
+          );
+          return null;
+        }
         if (type == 'scroll' && _targetFromAction(actionMap) == null) {
           onWarning?.call(
             'Scroll has no recorded position. Select a scroll target and record this action again.',

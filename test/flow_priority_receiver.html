@@ -21,6 +21,12 @@ button:disabled {opacity:.5} #state {white-space:pre-line; font:bold 16px/1.55 s
 <table id="people"><tr><th hidden>ID</th><th>Name</th><th>Team</th><th>Email</th></tr>
 <tr><td hidden>7</td><td>Ada</td><td hidden>Green</td><td>a@example.test</td></tr></table>
 <input id="append" value="first" aria-label="DOM input" />
+<section id="nine" style="font-size:13px">
+ <div id="ariaLock" contenteditable="true" aria-readonly="true">original</div>
+ <div id="mixed"><div>A</div><div>B</div><div>C<span>extra</span></div></div>
+ <div id="wrapper"><section><ul><li><span>Solo</span><span>Item</span></li></ul></section></div>
+ <table id="private"><tr><td hidden>hidden</td></tr><tr><td>shown</td></tr></table>
+</section>
 </main>
 <div id="probe">
 <ul id="one"><li><span>Ada</span><span>Lovelace</span></li></ul>
@@ -36,7 +42,7 @@ const get=id=>document.getElementById(id);
 const sample=get('sample'), stopButton=get('stop');
 get('marker').style.width=512/devicePixelRatio+'px';
 get('probe').style.top=(520/devicePixelRatio)+'px';
-let wrong=0, loops=0, enters=0, edits=0, dom=false;
+let validPress=0, wrong=0, loops=0, enters=0, edits=0, dom=false;
 let down=0,hold=0,heldCount=0,ticks=0,appearances=0,shortcuts=0;
 let dragStart,arc=0,travel=0;
 get('watch').onmousedown=e=>{dragStart=e; e.preventDefault();};
@@ -47,6 +53,7 @@ onkeyup=e=>{if(e.key==='Shift' && down){hold=performance.now()-down;down=0;}};
 get('decoy').onclick=()=>wrong++;
 onkeydown=e=>{
  if(e.key==='Shift' && !e.repeat){down=performance.now();heldCount++;}
+ if(e.key==='p'){validPress++;e.preventDefault();}
  if(e.key==='j'){ticks++;e.preventDefault();}
  if(e.key==='q'){appearances++;e.preventDefault();}
  if(e.key==='z'){shortcuts++;e.preventDefault();}
@@ -71,12 +78,26 @@ onload=async()=>{
  const disabled=await op('fill',{selector:'#locked'},{text:'unwanted'});
  const blocked=await op('click',{selector:'#blocked'});
  const reverse=await op('scroll',{selector:'#rev'},{direction:'left',distancePx:50});
- const extras={rows:single.count,columns:single.children[0].columns.join(' '),
+ let lockedChanges=0;
+ get('ariaLock').oninput=()=>lockedChanges++;
+ get('ariaLock').onchange=()=>lockedChanges++;
+ const readonly=await op('fill',{selector:'#ariaLock'},{text:'unexpected'});
+ const ambiguous=await op('extract',{selector:'#mixed'});
+ const chosen=await op('extract',{selector:'#mixed'},{rowSelector:':scope > div'});
+ const wrapped=await op('extract',{selector:'#wrapper'});
+ const visible=await op('extract',{selector:'#private'});
+ const extras={
+   readonly:!!readonly.error && get('ariaLock').textContent==='original' && lockedChanges===0,
+   ambiguous:!!ambiguous.error && !ambiguous.children,
+   selected:chosen.children?.map(c=>c.name),
+   wrapped:wrapped.children?.map(c=>c.columns),
+   visible:visible.children?.map(c=>c.name),
+   rows:single.count,columns:single.children[0].columns.join(' '),
    records:striped.children.map(r=>r.name).join(''),blocked:!!disabled.error&&!!blocked.error&&get('locked').value==='locked',
    moved:reverse.moved};
  sample.focus();sample.setSelectionRange(4,4);
  async function report(){
-   const data={active:document.hasFocus(),focused:document.activeElement===sample,text:sample.value,wrong,loops,enters,edits,dom,extras,hold,heldCount,ticks,appearances,shortcuts,travel,arc,scroll:get('wheel').scrollTop};
+   const data={active:document.hasFocus(),focused:document.activeElement===sample,text:sample.value,validPress,wrong,loops,enters,edits,dom,extras,hold,heldCount,ticks,appearances,shortcuts,travel,arc,scroll:get('wheel').scrollTop};
    get('counts').textContent='Loop passes '+loops+'   •   Unwanted clicks '+wrong+'   •   Enter '+enters;
    try{
      const phase=await (await fetch('/report',{method:'POST',body:JSON.stringify(data)})).json();

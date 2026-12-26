@@ -1,6 +1,7 @@
 """Flow target regressions using the production handlers without real input."""
 import ast
 import os
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ class FlowTargetTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         tree = ast.parse((Path(__file__).parents[1] / 'desktop_agent.py').read_text(encoding='utf8'))
-        names = {'handle_template_match', 'handle_execute_action', '_require_input_focus', '_safe_attr'}
+        names = {'handle_template_match', 'handle_execute_action', '_require_input_focus', '_safe_attr',
+                 '_get_accessibility_tree', '_observe_flow_target'}
         cls.methods = compile(ast.Module([n for n in ast.walk(tree)
                               if isinstance(n, ast.FunctionDef) and n.name in names], []),
                               'desktop_agent.py', 'exec')
@@ -35,7 +37,7 @@ class FlowTargetTests(unittest.TestCase):
         self.keys = Mock()
         self.keys.position.return_value = (0,0)
         methods = {}
-        exec(self.methods, dict(mss=Desktop, os=os, pyautogui=self.keys,
+        exec(self.methods, dict(mss=Desktop, os=os, pyautogui=self.keys, auto=Mock(), sys=sys,
                                 time=Mock(monotonic=lambda: 0), eprint=Mock()), methods)
         self.agent = type('Driver', (), methods)()
         self.agent.send_response = Mock()
@@ -52,6 +54,26 @@ class FlowTargetTests(unittest.TestCase):
             self.assertTrue(cv2.imwrite(file, self.screen[y:y+20, x:x+20, :3]))
             self.agent.handle_template_match({'payload':{'templatePath':file, 'searchRegion':region}})
             return self.agent.send_response.call_args.kwargs
+
+    def test_nested_foreground_observations_rearm_only_within_scan_budget(self):
+        agent = self.agent
+        agent.last_tree_truncated = False
+        agent.last_target_window_handle = 123
+        agent.last_target_window_info = agent.active_window_info
+        agent._control_type_set = lambda names: set()
+        # Layout containers may have no visible rectangle of their own.
+        rect = SimpleNamespace(width=lambda: 0)
+        for depth, complete in ((15, True), (32, True), (33, False)):
+            root = SimpleNamespace(BoundingRectangle=rect, GetChildren=lambda: [])
+            for _ in range(depth):
+                root = SimpleNamespace(BoundingRectangle=rect, GetChildren=lambda child=root: [child])
+            agent._select_accessibility_scan_root = Mock(
+                return_value=(root, {'source': 'foreground', 'handle': 123}))
+            self.assertEqual(agent._observe_flow_target()['observationComplete'], complete)
+            self.assertEqual(agent.node_cache, {'chosen': self.control})
+            self.assertFalse(agent.last_tree_truncated)
+        agent._get_accessibility_tree()
+        self.assertTrue(agent.last_tree_truncated)
 
     def test_left_and_above_primary(self):
         for region in (None, dict(x=20, y=20, width=50, height=50)):

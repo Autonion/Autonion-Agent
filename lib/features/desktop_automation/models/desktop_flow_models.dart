@@ -450,7 +450,13 @@ class KeyboardNodeConfig {
           [],
       action: KeyboardActionType.values.firstWhere(
         (a) => a.name == json['action'],
-        orElse: () => KeyboardActionType.press,
+        orElse: () {
+          // Only legacy files without the action property default to Press.
+          if (!json.containsKey('action')) return KeyboardActionType.press;
+          throw FormatException(
+            'Unsupported keyboard action "${json['action']}".',
+          );
+        },
       ),
       holdDurationMs: json['holdDurationMs'] as int?,
       repeatCount: json['repeatCount'] as int? ?? 1,
@@ -1084,6 +1090,54 @@ class DesktopFlowNode {
     }).toList();
   }
 
+  static const conditionOptions = {
+    'element_exists': 'Target exists',
+    'element_missing': 'Target missing',
+    'name_contains': 'Name contains',
+    'name_equals': 'Name equals',
+    'value_contains': 'Value contains',
+    'value_equals': 'Value equals',
+    'role_equals': 'Role equals',
+    'class_contains': 'Class contains',
+    'enabled': 'Enabled',
+    'focused': 'Focused',
+  };
+  static const detectOptions = {
+    'click_first': 'Click first match',
+    'count': 'Count matches',
+    'extract_text': 'Extract text',
+    'wait_until_visible': 'Wait until visible',
+  };
+
+  String get effectiveCondition =>
+      conditionOperator ?? conditionAttribute ?? 'element_exists';
+
+  /// Keep drafts editable even when an older or newer file contains a setting
+  /// the current runner cannot interpret.
+  String? get configurationError {
+    switch (nodeType) {
+      case DesktopFlowNodeType.conditional:
+        final op = effectiveCondition;
+        if (!conditionOptions.containsKey(op)) {
+          return 'Unsupported condition operator "$op".';
+        }
+        if (op.endsWith('_contains') && (conditionValue ?? '').trim().isEmpty) {
+          return 'Enter a nonempty comparison value for ${conditionOptions[op]}.';
+        }
+      case DesktopFlowNodeType.uiDetect:
+        if (!detectOptions.containsKey(detectAction ?? 'click_first')) {
+          return 'Unsupported UI Detect action "$detectAction".';
+        }
+      case DesktopFlowNodeType.delay:
+        if ((delayMs ?? 1000) < 0) {
+          return 'Delay must be a whole number of milliseconds, zero or greater.';
+        }
+      default:
+        break;
+    }
+    return null;
+  }
+
   factory DesktopFlowNode.fromJson(Map<String, dynamic> json) {
     return DesktopFlowNode(
       id: json['id'] as String,
@@ -1439,7 +1493,7 @@ class DesktopFlowNode {
   }
 
   String get _conditionSummary {
-    switch (conditionOperator ?? conditionAttribute ?? 'element_exists') {
+    switch (effectiveCondition) {
       case 'element_missing':
         return 'If target is missing';
       case 'name_contains':
@@ -1459,8 +1513,9 @@ class DesktopFlowNode {
       case 'focused':
         return 'If target is focused';
       case 'element_exists':
-      default:
         return 'If target exists';
+      default:
+        return 'Unsupported condition';
     }
   }
 }
@@ -1622,6 +1677,17 @@ class DesktopFlow {
     'tags': tags,
     'trigger': trigger.toJson(),
   };
+
+  /// Check all branches before dispatching even the first action.
+  String? get configurationError {
+    for (final node in nodes) {
+      final error = node.configurationError;
+      if (error != null) {
+        return '${node.label.isEmpty ? node.nodeType.displayName : node.label} — $error';
+      }
+    }
+    return null;
+  }
 
   /// Copy the whole graph, including nested browser and window bindings.
   /// Keep non-finite values intact so node validation can report them.

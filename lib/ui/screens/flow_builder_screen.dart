@@ -286,7 +286,12 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           _toolbarButton(
             icon: Icons.file_upload_outlined,
             label: 'Export',
-            onPressed: () => provider.exportCurrentFlow(),
+            onPressed: () async {
+              if (provider.isDirty && !await _saveDraft(provider)) return;
+              if (mounted && identical(provider.currentFlow, flow)) {
+                await provider.exportCurrentFlow();
+              }
+            },
           ),
           const SizedBox(width: 8),
           // Run / Stop button
@@ -880,6 +885,14 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
               }),
 
               // Type-specific fields
+              if (node.configurationError case final error?)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    error,
+                    style: const TextStyle(color: AppColors.error),
+                  ),
+                ),
               ..._buildTypeSpecificFields(provider, node),
             ],
           ),
@@ -920,7 +933,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
             'Delay (milliseconds)',
             (node.delayMs ?? 1000).toString(),
             (val) {
-              node.delayMs = int.tryParse(val) ?? 1000;
+              node.delayMs = int.tryParse(val.trim()) ?? -1;
               provider.updateNode(node);
             },
             isNumber: true,
@@ -1123,8 +1136,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
     FlowBuilderProvider provider,
     DesktopFlowNode node,
   ) {
-    final operator =
-        node.conditionOperator ?? node.conditionAttribute ?? 'element_exists';
+    final operator = node.effectiveCondition;
     final needsValue = <String>{
       'name_contains',
       'name_equals',
@@ -1157,35 +1169,9 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         _buildDropdown<String>(
           label: 'Condition',
           value: operator,
-          items: const [
-            DropdownMenuItem(
-              value: 'element_exists',
-              child: Text('Target exists'),
-            ),
-            DropdownMenuItem(
-              value: 'element_missing',
-              child: Text('Target missing'),
-            ),
-            DropdownMenuItem(
-              value: 'name_contains',
-              child: Text('Name contains'),
-            ),
-            DropdownMenuItem(value: 'name_equals', child: Text('Name equals')),
-            DropdownMenuItem(
-              value: 'value_contains',
-              child: Text('Value contains'),
-            ),
-            DropdownMenuItem(
-              value: 'value_equals',
-              child: Text('Value equals'),
-            ),
-            DropdownMenuItem(value: 'role_equals', child: Text('Role equals')),
-            DropdownMenuItem(
-              value: 'class_contains',
-              child: Text('Class contains'),
-            ),
-            DropdownMenuItem(value: 'enabled', child: Text('Enabled')),
-            DropdownMenuItem(value: 'focused', child: Text('Focused')),
+          items: [
+            for (final option in DesktopFlowNode.conditionOptions.entries)
+              DropdownMenuItem(value: option.key, child: Text(option.value)),
           ],
           onChanged: (value) {
             if (value == null) return;
@@ -1775,20 +1761,9 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         _buildDropdown<String>(
           label: 'Action',
           value: node.detectAction ?? 'click_first',
-          items: const [
-            DropdownMenuItem(
-              value: 'click_first',
-              child: Text('Click first match'),
-            ),
-            DropdownMenuItem(value: 'count', child: Text('Count matches')),
-            DropdownMenuItem(
-              value: 'extract_text',
-              child: Text('Extract text'),
-            ),
-            DropdownMenuItem(
-              value: 'wait_until_visible',
-              child: Text('Wait until visible'),
-            ),
+          items: [
+            for (final option in DesktopFlowNode.detectOptions.entries)
+              DropdownMenuItem(value: option.key, child: Text(option.value)),
           ],
           onChanged: (value) {
             if (value == null) return;
@@ -4108,12 +4083,21 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: DropdownButtonFormField<T>(
+        key: ValueKey((label, value)),
         initialValue: value,
         isExpanded: true,
         dropdownColor: AppColors.surfaceElevated,
         style: const TextStyle(color: AppColors.textPrimary, fontSize: 13),
         decoration: _inputDecoration(label: label),
-        items: items,
+        items: [
+          if (!items.any((item) => item.value == value))
+            DropdownMenuItem<T>(
+              value: value,
+              enabled: false,
+              child: Text('Unsupported ($value)'),
+            ),
+          ...items,
+        ],
         onChanged: onChanged,
       ),
     );

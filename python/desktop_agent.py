@@ -1260,6 +1260,10 @@ class DesktopAgent:
         elements = []
         node_id_counter = 0
         scan_deadline = time.monotonic() + 6.0
+        # Chrome may nest a page below several layers of browser UI. A
+        # truncated observation cannot establish absence to re-arm a trigger.
+        # Retain the same node and time budgets and the picker's depth limit.
+        max_depth = 32 if payload.get("foregroundOnly") else 14
         self.last_tree_truncated = False
 
         root = auto.GetRootControl()
@@ -1305,7 +1309,7 @@ class DesktopAgent:
             nonlocal node_id_counter
             if not control:
                 return
-            if depth > 14 or node_id_counter >= 350 or time.monotonic() >= scan_deadline:
+            if depth > max_depth or node_id_counter >= 350 or time.monotonic() >= scan_deadline:
                 self.last_tree_truncated = True
                 return
 

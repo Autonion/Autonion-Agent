@@ -372,6 +372,9 @@ class FlowExecutionService extends ChangeNotifier {
         ),
       );
 
+      final invalid = flow.configurationError;
+      if (invalid != null) throw FlowExecutionException(invalid);
+
       // Find the start node
       final startNode = flow.startNode;
       if (startNode == null) {
@@ -1843,8 +1846,7 @@ class FlowExecutionService extends ChangeNotifier {
   }
 
   Future<bool> _evaluateCondition(DesktopFlowNode node) async {
-    final operator =
-        node.conditionOperator ?? node.conditionAttribute ?? 'element_exists';
+    final operator = node.effectiveCondition;
     final screen = await _getFlowScreenState(AutomationTier.accessibilityOnly);
     final element = visibleTarget(screen.elements, node.target);
 
@@ -1880,7 +1882,9 @@ class FlowExecutionService extends ChangeNotifier {
       case 'focused':
         return element?.isFocused ?? false;
       default:
-        return element != null;
+        throw FlowExecutionException(
+          'Unsupported condition operator "$operator".',
+        );
     }
   }
 
@@ -2147,7 +2151,7 @@ class FlowExecutionService extends ChangeNotifier {
         );
 
       default:
-        _log.info('FlowExec', 'UI Detect: Unknown action "$action"');
+        throw FlowExecutionException('Unsupported UI Detect action "$action".');
     }
   }
 

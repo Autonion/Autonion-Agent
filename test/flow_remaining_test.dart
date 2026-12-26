@@ -27,6 +27,7 @@ class FixtureScreen extends EmptyScreen {
   FixtureScreen(super.log);
   bool enabled = true;
   bool empty = false;
+  int observations = 0;
   @override
   Future<dynamic> sendCommand(
     String action, [
@@ -35,6 +36,7 @@ class FixtureScreen extends EmptyScreen {
     if (action != 'get_screen_state' && action != 'observe_flow_target') {
       throw StateError(action);
     }
+    observations++;
     return <String, dynamic>{
       'activeWindowSource': 'foreground',
       'elements': [
@@ -260,6 +262,200 @@ void main() {
         ),
         isNotNull,
       );
+    },
+  );
+  Future<DesktopFlow?> importFixture(
+    Map<String, dynamic> json, {
+    void Function(String)? onError,
+  }) async {
+    final file = File('${temp.path}/fixture.json');
+    await file.writeAsString(jsonEncode(json));
+    return storage.importFlowFromFile(file.path, onError: onError);
+  }
+
+  test(
+    'Unsupported keyboard actions are rejected, missing legacy actions still press',
+    () async {
+      final json = graph([keyNode('a')], []).toJson();
+      final config = json['nodes'][1]['keyboardConfig'] as Map;
+      for (final action in ['unknown', '', null, 0, 'Press']) {
+        config['action'] = action;
+        String? message;
+        expect(await importFixture(json, onError: (s) => message = s), isNull);
+        expect(message, contains('Unsupported keyboard action'));
+      }
+      expect(await storage.listFlows(), isEmpty);
+      config.remove('action');
+      final legacy = await importFixture(json);
+      expect((await engine.executeFlow(legacy!)).success, true);
+      expect(input.actions.single.type, 'hotkey');
+      expect(keys(), ['a']);
+      for (final action in KeyboardActionType.values) {
+        config['action'] = action.name;
+        expect(
+          (await importFixture(json))!.nodes.last.keyboardConfig!.action,
+          action,
+        );
+      }
+    },
+  );
+
+  test(
+    'Unsupported rules and invalid delays fail before earlier input and do not save or import',
+    () async {
+      final target = UITargetSelector.fromStableId('id1');
+      final cases = <DesktopFlowNode, String>{
+        node(DesktopFlowNodeType.conditional, 'bad')
+              ..target = target
+              ..conditionOperator = 'new_operator':
+            'Unsupported condition operator',
+        node(DesktopFlowNodeType.conditional, 'bad')
+              ..target = target
+              ..conditionAttribute = 'future_rule':
+            'Unsupported condition operator',
+        node(DesktopFlowNodeType.uiDetect, 'bad')
+              ..target = target
+              ..detectAction = 'future_detect':
+            'Unsupported UI Detect action',
+        node(DesktopFlowNodeType.delay, 'bad')..delayMs = -5: 'Delay must',
+      };
+      for (final entry in cases.entries) {
+        final flow = graph(
+          [keyNode('a'), entry.key, keyNode('b'), keyNode('c')],
+          [
+            edge('a', 'bad'),
+            edge('bad', 'b', 'success'),
+            edge('bad', 'c', 'failure'),
+          ],
+        );
+        final r = await engine.executeFlow(flow);
+        expect(r.success, false);
+        expect(r.errorMessage, contains(entry.value));
+        expect(r.stepsExecuted, 0);
+        expect(engine.isRunning, false);
+        await expectLater(storage.saveFlow(flow), throwsFormatException);
+        String? message;
+        expect(
+          await importFixture(flow.toJson(), onError: (e) => message = e),
+          isNull,
+        );
+        expect(message, contains(entry.value));
+      }
+      expect(input.actions, isEmpty);
+      expect(screen.observations, 0);
+      expect(await storage.listFlows(), isEmpty);
+    },
+  );
+
+  for (final op in ['name_contains', 'value_contains', 'class_contains']) {
+    test(
+      '$op rejects missing and whitespace-only operands on either branch',
+      () async {
+        final n = condition(true)
+          ..conditionOperator = op
+          ..target = UITargetSelector.fromStableId('id1');
+        final flow = graph(
+          [n, keyNode('a'), keyNode('b')],
+          [edge('if', 'a', 'true'), edge('if', 'b', 'false')],
+        );
+        for (final value in [null, '', '  ', '\t\n', '\u00a0']) {
+          n.conditionValue = value;
+          final r = await engine.executeFlow(flow);
+          expect(r.errorMessage, contains('nonempty comparison'));
+          expect(await importFixture(flow.toJson()), isNull);
+        }
+        expect(screen.observations, 0);
+        expect(input.actions, isEmpty);
+        n.conditionValue = ' ItEM ';
+        expect((await engine.executeFlow(flow)).success, true);
+        expect(keys(), [op == 'name_contains' ? 'a' : 'b']);
+      },
+    );
+  }
+
+  test(
+    'Legacy conditions, zero delays, and empty equality operands are valid',
+    () async {
+      final condition = node(DesktopFlowNodeType.conditional, 'rule')
+        ..target = UITargetSelector.fromStableId('id1')
+        ..conditionAttribute = 'value_equals'
+        ..conditionValue = '';
+      final f = graph(
+        [
+          node(DesktopFlowNodeType.delay, 'delay')..delayMs = 0,
+          condition,
+          keyNode('a'),
+          keyNode('b'),
+        ],
+        [
+          edge('delay', 'rule'),
+          edge('rule', 'a', 'true'),
+          edge('rule', 'b', 'false'),
+        ],
+      );
+      final imported = await importFixture(f.toJson());
+      expect((await engine.executeFlow(imported!)).success, true);
+      expect(keys(), ['a']);
+      String? warning;
+      expect(
+        await storage.createFlowFromActionHistory('bad wait', [
+          {
+            'action': {'type': 'wait', 'durationMs': -2},
+          },
+        ], onWarning: (m) => warning = m),
+        isNull,
+      );
+      expect(warning, contains('delay'));
+    },
+  );
+
+  testWidgets(
+    'Draft validation displays current errors and clears them after correction',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1440, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      provider.newFlow('Draft errors');
+      provider.addNode(DesktopFlowNodeType.delay, 10150, 10000);
+      final delay = provider.currentFlow!.nodes.last;
+      provider.selectNode(delay.id);
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: provider,
+          child: const MaterialApp(home: Scaffold(body: FlowBuilderScreen())),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Finder field(String label) => find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.labelText == label,
+      );
+      for (final text in ['-1', 'invalid', '']) {
+        await tester.enterText(field('Delay (milliseconds)'), text);
+        await tester.pump();
+        expect(find.textContaining('Delay must'), findsOneWidget);
+      }
+      await tester.enterText(field('Delay (milliseconds)'), '0');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Delay must'), findsNothing);
+      expect(delay.delayMs, 0);
+      provider.addNode(DesktopFlowNodeType.conditional, 10150, 10200);
+      final rule = provider.currentFlow!.nodes.last
+        ..conditionOperator = 'name_contains';
+      provider.selectNode(rule.id);
+      await tester.pumpAndSettle();
+      await tester.enterText(field('Compare value'), '   ');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('nonempty comparison'), findsOneWidget);
+      await tester.enterText(field('Compare value'), 'Name');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('nonempty comparison'), findsNothing);
+      rule.conditionOperator = 'invalid';
+      provider.updateNode(rule);
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Unsupported condition operator'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
     },
   );
   test('Disabled target is present but not enabled', () async {
