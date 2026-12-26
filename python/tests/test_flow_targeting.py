@@ -77,6 +77,20 @@ class FlowTargetTests(unittest.TestCase):
         self.agent.handle_execute_action({'payload':dict(data, **args)})
         return self.agent.send_response.call_args.kwargs['success']
 
+    def test_keys_held_then_released_in_reverse_order(self):
+        self.keys.KEYBOARD_KEYS = ["shift", "a"]
+        self.assertTrue(self.dispatch(type="key_down", keys=["shift","a"]))
+        self.keys.keyUp.assert_not_called()
+        self.assertTrue(self.dispatch(type="key_up", keys=["shift","a"]))
+        self.assertEqual([c.args[0] for c in self.keys.keyUp.call_args_list], ["a", "shift"])
+        self.keys.hotkey.assert_not_called()
+
+    def test_partial_hold_releases_modifiers(self):
+        self.keys.KEYBOARD_KEYS = ["shift", "a"]
+        self.keys.keyDown.side_effect = [None, RuntimeError("test")]
+        self.assertFalse(self.dispatch(type="key_down", keys=["shift","a"]))
+        self.keys.keyUp.assert_called_once_with("shift", _pause=False)
+
     def test_focus_guard_blocks_select_all_and_submit(self):
         self.control.HasKeyboardFocus = False
         self.assertFalse(self.dispatch())

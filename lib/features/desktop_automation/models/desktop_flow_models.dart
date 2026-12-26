@@ -306,6 +306,13 @@ class UITargetSelector {
     hintValue: hintValue,
   );
 
+  bool get isDesktopSelector => switch (mode) {
+    UITargetMode.uiaAttribute => hasAnyAttribute,
+    UITargetMode.stableId => stableId?.trim().isNotEmpty == true,
+    UITargetMode.coordinate => x?.isFinite == true && y?.isFinite == true,
+    UITargetMode.browserDom => false,
+  };
+
   factory UITargetSelector.fromJson(Map<String, dynamic> json) {
     return UITargetSelector(
       browser: json['browser'] == null
@@ -688,6 +695,9 @@ class FlowTrigger {
 
   /// Whether this trigger is currently active.
   final bool enabled;
+  // Old builds persisted enabled=true for inert settings. Require local consent.
+  final bool armed;
+  bool get automatic => type != FlowTriggerType.manual && enabled && armed;
 
   const FlowTrigger({
     required this.type,
@@ -695,6 +705,7 @@ class FlowTrigger {
     this.elementMatch,
     this.scheduleIntervalMs,
     this.enabled = true,
+    this.armed = false,
   });
 
   /// Default: manual trigger.
@@ -703,6 +714,7 @@ class FlowTrigger {
       hotkeyCombo = null,
       elementMatch = null,
       scheduleIntervalMs = null,
+      armed = false,
       enabled = true;
 
   factory FlowTrigger.fromJson(Map<String, dynamic> json) {
@@ -719,6 +731,7 @@ class FlowTrigger {
           : null,
       scheduleIntervalMs: json['scheduleIntervalMs'] as int?,
       enabled: json['enabled'] as bool? ?? true,
+      armed: json['armed'] == true,
     );
   }
 
@@ -728,10 +741,14 @@ class FlowTrigger {
     if (elementMatch != null) 'elementMatch': elementMatch!.toJson(),
     if (scheduleIntervalMs != null) 'scheduleIntervalMs': scheduleIntervalMs,
     'enabled': enabled,
+    if (armed) 'armed': true,
   };
 
   /// User-readable summary for the UI.
-  String get summary {
+  String get summary => type == FlowTriggerType.manual || automatic
+      ? _summary
+      : 'Off · $_summary';
+  String get _summary {
     switch (type) {
       case FlowTriggerType.manual:
         return 'Manual';
@@ -753,8 +770,10 @@ class FlowTrigger {
     UITargetSelector? elementMatch,
     int? scheduleIntervalMs,
     bool? enabled,
+    bool? armed,
   }) {
     return FlowTrigger(
+      armed: armed ?? this.armed,
       type: type ?? this.type,
       hotkeyCombo: hotkeyCombo ?? this.hotkeyCombo,
       elementMatch: elementMatch ?? this.elementMatch,
@@ -925,6 +944,8 @@ class DesktopFlowNode {
   String? swipeDirection;
   int? swipeDistance;
   int? swipeDuration;
+  String? swipeButton;
+  List<Map<String, double>>? swipePath;
   int? swipeStartX;
   int? swipeStartY;
   int? swipeEndX;
@@ -1009,6 +1030,8 @@ class DesktopFlowNode {
     this.swipeDirection,
     this.swipeDistance,
     this.swipeDuration,
+    this.swipeButton,
+    this.swipePath,
     this.swipeStartX,
     this.swipeStartY,
     this.swipeEndX,
@@ -1033,6 +1056,33 @@ class DesktopFlowNode {
     this.dataIteratorConfig,
     this.settleDelayMs,
   }) : id = id ?? const Uuid().v4();
+
+  static List<Map<String, double>>? parseDragPath(dynamic value) {
+    if (value == null) return null;
+    if (value is! List || value.length < 2) {
+      throw const FormatException('A recorded drag needs at least two points.');
+    }
+    return value.map((point) {
+      final x = _asDouble(
+        point is Map
+            ? point['x']
+            : point is List && point.length >= 2
+            ? point[0]
+            : null,
+      );
+      final y = _asDouble(
+        point is Map
+            ? point['y']
+            : point is List && point.length >= 2
+            ? point[1]
+            : null,
+      );
+      if (x == null || y == null || !x.isFinite || !y.isFinite) {
+        throw const FormatException('Invalid recorded drag point.');
+      }
+      return {'x': x, 'y': y};
+    }).toList();
+  }
 
   factory DesktopFlowNode.fromJson(Map<String, dynamic> json) {
     return DesktopFlowNode(
@@ -1080,6 +1130,8 @@ class DesktopFlowNode {
       swipeDirection: json['swipeDirection'] as String?,
       swipeDistance: json['swipeDistance'] as int?,
       swipeDuration: json['swipeDuration'] as int?,
+      swipeButton: json['swipeButton'] as String?,
+      swipePath: parseDragPath(json['swipePath']),
       swipeStartX: json['swipeStartX'] as int?,
       swipeStartY: json['swipeStartY'] as int?,
       swipeEndX: json['swipeEndX'] as int?,
@@ -1144,6 +1196,8 @@ class DesktopFlowNode {
     if (swipeDirection != null) 'swipeDirection': swipeDirection,
     if (swipeDistance != null) 'swipeDistance': swipeDistance,
     if (swipeDuration != null) 'swipeDuration': swipeDuration,
+    if (swipeButton != null) 'swipeButton': swipeButton,
+    if (swipePath != null) 'swipePath': swipePath,
     if (swipeStartX != null) 'swipeStartX': swipeStartX,
     if (swipeStartY != null) 'swipeStartY': swipeStartY,
     if (swipeEndX != null) 'swipeEndX': swipeEndX,
@@ -1285,6 +1339,8 @@ class DesktopFlowNode {
     String? swipeDirection,
     int? swipeDistance,
     int? swipeDuration,
+    String? swipeButton,
+    List<Map<String, double>>? swipePath,
     int? swipeStartX,
     int? swipeStartY,
     int? swipeEndX,
@@ -1337,6 +1393,8 @@ class DesktopFlowNode {
       swipeDirection: swipeDirection ?? this.swipeDirection,
       swipeDistance: swipeDistance ?? this.swipeDistance,
       swipeDuration: swipeDuration ?? this.swipeDuration,
+      swipeButton: swipeButton ?? this.swipeButton,
+      swipePath: swipePath ?? this.swipePath,
       swipeStartX: swipeStartX ?? this.swipeStartX,
       swipeStartY: swipeStartY ?? this.swipeStartY,
       swipeEndX: swipeEndX ?? this.swipeEndX,

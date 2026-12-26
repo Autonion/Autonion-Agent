@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:autonion_cross_device/features/desktop_automation/services/flow_trigger_service.dart';
 import 'dart:io';
 
 import 'package:autonion_cross_device/core/di/service_locator.dart';
@@ -35,6 +36,10 @@ class LabInput extends InputSimulationService {
   final actions = <DesktopAction>[];
   @override
   Future<Map<String, dynamic>> execute(DesktopAction action) async {
+    if (action.type == 'key_up') {
+      actions.add(action);
+      return super.execute(action);
+    }
     final win = await agent.sendCommand('get_foreground_hwnd');
     if (win['title'] != 'Autonion Priority Lab - Google Chrome' || !ready()) {
       throw StateError('Local Chrome receiver must be active');
@@ -106,7 +111,7 @@ void main() {
         ws.dispose();
       });
       final checks = <String>[];
-      var running = false, finished = false;
+      var running = false, finished = false, beacon = false;
       void pass(String s) {
         checks.add(s);
         stdout.writeln('LAB $s');
@@ -157,6 +162,7 @@ void main() {
                 'message': checks.join('\n'),
                 'running': running,
                 'finished': finished,
+                'beacon': beacon,
               }),
             );
           } else if (req.uri.path == '/stop' && running) {
@@ -180,7 +186,13 @@ void main() {
         seconds: 200,
       );
       expect(report['dom'], true);
-      pass('09  Hidden columns and DOM append passed');
+      final extra = report['extras'];
+      expect(extra['rows'], 1);
+      expect(extra['columns'], 'Ada Lovelace');
+      expect(extra['records'], 'ABC');
+      expect(extra['blocked'], true);
+      expect(extra['moved'], closeTo(-50, 1));
+      pass('DOM tables, lists, disabled fields and reverse scroll passed');
       Future<void> check(DesktopFlow flow, [String? error]) async {
         final r = await engine.executeFlow(flow);
         if (error == null) {
@@ -276,6 +288,147 @@ void main() {
       expect(snap.success, true);
       await waitFor(() => report['text'] == 'goodaaaacef', 'Draft isolation');
       pass('05  07  Outer Done ran once and edits stayed separate');
+      final detect = node(DesktopFlowNodeType.uiDetect, 'detect')
+        ..target = UITargetSelector.fromAttributes(name: 'Never click')
+        ..detectAction = 'count'
+        ..detectOutputKey = 'hits';
+      final write = node(
+        DesktopFlowNodeType.typeText,
+        'write',
+        text: '{{hits}}',
+      )..target = UITargetSelector.fromAttributes(name: 'Autonion sample text');
+      await check(graph([detect, write], [edge('detect', 'write')]));
+      await waitFor(() => report['text'] == '1', 'Detect count');
+      detect.detectAction = 'extract_text';
+      await check(graph([detect, write], [edge('detect', 'write')]));
+      await waitFor(() => report['text'] == 'Never click', 'Detect text');
+      await check(graph([field..text = 'goodaaaacef'], []));
+      await waitFor(() => report['text'] == 'goodaaaacef', 'Restore field');
+      final pressed = keyNode('shift')
+        ..keyboardConfig = const KeyboardNodeConfig(
+          keys: ['shift'],
+          action: KeyboardActionType.hold,
+          holdDurationMs: 320,
+        );
+      final released = keyNode('release')
+        ..keyboardConfig = const KeyboardNodeConfig(
+          keys: ['shift'],
+          action: KeyboardActionType.release,
+        );
+      await check(graph([pressed, released], [edge('shift', 'release')]));
+      await waitFor(() => report['hold'] > 0, 'Timed key release');
+      expect(report['hold'], greaterThanOrEqualTo(295));
+      expect(report['heldCount'], 1);
+      pass(
+        'Detect outputs and ${report['hold'].round()} ms keyboard hold passed',
+      );
+      final auto = FlowTriggerService(
+        storage: storage,
+        execution: engine,
+        bridge: bridge,
+        log: log,
+      );
+      var disposed = false;
+      addTearDown(() {
+        if (!disposed) auto.dispose();
+      });
+      await auto.start();
+      final timed = graph([keyNode('j')], [])
+        ..trigger = const FlowTrigger(
+          type: FlowTriggerType.scheduled,
+          armed: true,
+          scheduleIntervalMs: 1000,
+        );
+      await storage.saveFlow(timed);
+      await waitFor(() => report['ticks'] == 2, 'Two scheduled runs');
+      timed.trigger = timed.trigger.copyWith(enabled: false);
+      await storage.saveFlow(timed);
+      final watch = graph([keyNode('q')], [])
+        ..trigger = FlowTrigger(
+          type: FlowTriggerType.elementAppear,
+          armed: true,
+          elementMatch: UITargetSelector.fromAttributes(
+            name: 'Flow watch beacon',
+          ),
+        );
+      await storage.saveFlow(watch);
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      expect(report['appearances'], 0);
+      expect(report['ticks'], 2);
+      beacon = true;
+      await waitFor(() => report['appearances'] == 1, 'First appearance');
+      await Future<void>.delayed(const Duration(milliseconds: 1600));
+      expect(report['appearances'], 1);
+      beacon = false;
+      await Future<void>.delayed(const Duration(milliseconds: 2200));
+      beacon = true;
+      await waitFor(() => report['appearances'] == 2, 'Second appearance');
+      await storage.deleteFlow(watch.id);
+      pass('Schedule, disable and two separate appearances passed');
+      final scan = await bridge.sendCommand('observe_flow_target');
+      final bounds = (scan['elements'] as List).singleWhere(
+        (el) => el['name'] == 'Flow watch beacon' && el['isClickable'] == true,
+      )['boundingBox'];
+      final x = (bounds['x'] + bounds['width'] / 2).round();
+      final y = (bounds['y'] + bounds['height'] / 2).round();
+      expect(bounds['width'], greaterThan(140));
+      expect(bounds['height'], greaterThan(65));
+      final motion = await storage.createFlowFromActionHistory(
+        'recorded motion',
+        [
+          {
+            'action': {
+              'type': 'drag',
+              'coordinateSpace': 'screen',
+              'durationMs': 450,
+              'path': [
+                [x - 54, y],
+                [x, y - 26],
+                [x + 54, y],
+              ],
+            },
+            'result': {'status': 'executed'},
+          },
+          {
+            'action': {'type': 'scroll', 'amount': 120, 'direction': 'down'},
+            'result': {'status': 'verified', 'targetX': x, 'targetY': y},
+          },
+        ],
+      );
+      await check((await storage.loadFlow(motion!.id))!);
+      await waitFor(
+        () =>
+            report['travel'] > 40 && report['arc'] > 6 && report['scroll'] > 0,
+        'Saved path and wheel target',
+      );
+      expect(
+        report['active'],
+        true,
+        reason: 'The native scroll stole page focus',
+      );
+      pass('Three-point recorded drag and captured wheel target passed');
+      final hot = graph([keyNode('z')], [])
+        ..trigger = const FlowTrigger(
+          type: FlowTriggerType.hotkey,
+          armed: true,
+          hotkeyCombo: 'ctrl+shift+f8',
+        );
+      await storage.saveFlow(hot);
+      await Future<void>.delayed(const Duration(milliseconds: 650));
+      expect(auto.issue(hot.id), isNull);
+      pass('Ready. Press Ctrl + Shift + F8 in the test tab.');
+      await waitFor(
+        () => report['shortcuts'] == 1 || auto.issue(hot.id) != null,
+        'Global hotkey',
+        seconds: 120,
+      );
+      expect(auto.issue(hot.id), isNull);
+      await storage.deleteFlow(hot.id);
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(report['shortcuts'], 1);
+      auto.dispose();
+      disposed = true;
+      pass('Global shortcut passed');
       final continuous = graph(
         [
           repeat('r')..repeatUntilStopped = true,
@@ -313,6 +466,10 @@ void main() {
       expect(report['text'], 'goodaaaacef');
       expect(report['wrong'], 0);
       expect(report['enters'], 0);
+      expect(report['ticks'], 2);
+      expect(report['appearances'], 2);
+      expect(report['shortcuts'], 1);
+      expect(result.stepsExecuted, report['loops']);
       pass(
         '04  08  Stopped after ${report['loops']} passes. All checks passed.',
       );

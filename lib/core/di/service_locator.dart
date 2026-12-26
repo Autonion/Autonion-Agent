@@ -19,6 +19,7 @@ import '../../features/desktop_automation/services/input_simulation_service.dart
 import '../../features/desktop_automation/services/python_bridge_service.dart';
 import '../../features/desktop_automation/services/flow_storage_service.dart';
 import '../../features/desktop_automation/services/flow_execution_service.dart';
+import '../../features/desktop_automation/services/flow_trigger_service.dart';
 import '../../features/desktop_automation/services/secure_credential_service.dart';
 import '../../features/desktop_automation/services/unlock_service_pipe.dart';
 import '../../features/desktop_automation/services/unlock_admin_service.dart';
@@ -149,6 +150,15 @@ Future<void> setupServiceLocator() async {
       credentials: secureCredentials,
     );
     getIt.registerSingleton<FlowExecutionService>(flowExecution);
+    getIt.registerLazySingleton<FlowTriggerService>(
+      () => FlowTriggerService(
+        storage: flowStorage,
+        execution: flowExecution,
+        bridge: pythonBridge,
+        log: log,
+      ),
+      dispose: (service) => service.dispose(),
+    );
   }
 
   // ── Providers ───────────────────────────────────────────

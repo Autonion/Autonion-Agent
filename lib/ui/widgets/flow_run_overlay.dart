@@ -5,6 +5,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../../core/di/service_locator.dart';
 import '../../features/desktop_automation/services/flow_execution_service.dart';
+import '../../features/desktop_automation/services/flow_trigger_service.dart';
 import '../../features/desktop_automation/services/python_bridge_service.dart';
 import '../../features/system/services/window_manager_service.dart';
 import '../theme/app_colors.dart';
@@ -66,6 +67,11 @@ class _FlowRunOverlayState extends State<FlowRunOverlay> {
       prepare: () => _serializeTransition(_enterOverlayMode),
       restore: () => _serializeTransition(_restoreWindow),
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && getIt.isRegistered<FlowTriggerService>()) {
+        unawaited(getIt<FlowTriggerService>().start());
+      }
+    });
   }
 
   @override
@@ -311,8 +317,10 @@ class _FlowOverlayBar extends StatelessWidget {
       builder: (context, _) {
         final progress = execution.currentProgress;
         final isStopping = execution.stopRequested;
-        final stepLabel = progress == null || progress.totalSteps == 0
+        final stepLabel = progress == null
             ? 'Running'
+            : progress.totalSteps == 0
+            ? '${progress.currentStep} actions'
             : '${progress.currentStep}/${progress.totalSteps}';
 
         return Scaffold(

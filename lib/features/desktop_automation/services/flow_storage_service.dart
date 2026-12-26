@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -14,6 +17,8 @@ import '../models/desktop_flow_models.dart';
 /// for listing/syncing without loading full flow graphs.
 class FlowStorageService {
   final LoggingService _log;
+  final _changes = StreamController<String>.broadcast(sync: true);
+  Stream<String> get changes => _changes.stream;
   late final Directory _flowsDir;
   final Directory? root;
   Future<void>? _initializing;
@@ -39,7 +44,16 @@ class FlowStorageService {
   }
 
   /// Path for a given flow ID.
-  String _flowPath(String id) => p.join(_flowsDir.path, '$id.json');
+  String _flowPath(String id) {
+    if (id.isEmpty ||
+        id == '.' ||
+        id == '..' ||
+        p.basename(id) != id ||
+        id.contains(RegExp(r'[\\/:]'))) {
+      throw const FormatException('Invalid flow ID');
+    }
+    return p.join(_flowsDir.path, '$id.json');
+  }
 
   /// Save a flow to disk. Updates `updatedAt` timestamp.
   Future<void> saveFlow(DesktopFlow flow) async {
@@ -51,6 +65,7 @@ class FlowStorageService {
     try {
       await temp.writeAsString(json, flush: true);
       await temp.rename(file.path);
+      _changes.add(flow.id);
     } finally {
       if (await temp.exists()) await temp.delete();
     }
@@ -108,12 +123,51 @@ class FlowStorageService {
     await _ensureInitialized();
     final file = File(_flowPath(id));
     if (await file.exists()) {
+      final flow = await loadFlow(id);
       await file.delete();
+      _changes.add(id);
+      if (flow != null) await _deleteOwnedTemplates(id, flow);
       _log.info('FlowStorage', 'Deleted flow: $id');
       return true;
     }
     _log.warn('FlowStorage', 'Cannot delete — flow not found: $id');
     return false;
+  }
+
+  Future<void> _deleteOwnedTemplates(String id, DesktopFlow flow) async {
+    final base = p.join(_flowsDir.parent.path, 'visual_templates');
+    final dir = Directory(p.join(base, id));
+    if (!await dir.exists() ||
+        await FileSystemEntity.isLink(base) ||
+        await FileSystemEntity.isLink(dir.path)) {
+      return;
+    }
+    final remaining = (await listFlows())
+        .expand((f) => f.nodes)
+        .map((n) => n.templateImagePath)
+        .whereType<String>()
+        .toList();
+    // A replacement has a new name. Earlier crops still belong to the
+    // same flow, even after the original node has been removed.
+    final referenced = flow.nodes
+        .map((n) => n.templateImagePath)
+        .whereType<String>()
+        .toList();
+    final generated = RegExp(
+      r'^(?:[a-zA-Z0-9_-]+_)?[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.png$',
+    );
+    await for (final entry in dir.list(followLinks: false)) {
+      if (entry is! File || p.extension(entry.path).toLowerCase() != '.png') {
+        continue;
+      }
+      if (!generated.hasMatch(p.basename(entry.path)) &&
+          !referenced.any((path) => p.equals(path, entry.path))) {
+        continue;
+      }
+      if (remaining.any((path) => p.equals(path, entry.path))) continue;
+      await entry.delete();
+    }
+    if (await dir.list().isEmpty) await dir.delete();
   }
 
   /// Check if a flow exists on disk.
@@ -130,37 +184,65 @@ class FlowStorageService {
 
   // Templates travel inside the JSON. Never read a path supplied by an import.
   Future<Map<String, dynamic>> _portable(DesktopFlow flow) async {
-    final json = flow.toJson();
+    final json = flow.toJson()
+      ..['trigger'] = flow.trigger.copyWith(armed: false).toJson();
     final templates = <String, String>{};
     for (final map in json['nodes'] as List) {
       map.remove('hasUnlockPassword');
       final path = map.remove('templateImagePath') as String?;
       if (path == null || path.isEmpty) continue;
       final bytes = await File(path).readAsBytes();
-      _checkTemplate(bytes);
+      await _checkTemplate(bytes);
       templates[map['id'] as String] = base64Encode(bytes);
     }
     if (templates.isNotEmpty) json['templatePngs'] = templates;
     return json;
   }
 
-  void _checkTemplate(List<int> bytes) {
+  Future<void> _checkTemplate(Uint8List bytes) async {
     const png = [137, 80, 78, 71, 13, 10, 26, 10];
     if (bytes.length < 33 ||
         !png.asMap().entries.every((e) => bytes[e.key] == e.value)) {
       throw const FormatException('Invalid visual template PNG');
     }
+    final header = ByteData.sublistView(bytes);
+    final width = header.getUint32(16), height = header.getUint32(20);
+    if (width < 1 ||
+        height < 1 ||
+        width * height > 64000000 ||
+        header.getUint32(bytes.length - 8) != 0x49454e44) {
+      throw const FormatException(
+        'Invalid visual template PNG dimensions or data.',
+      );
+    }
+    try {
+      final codec = await ui.instantiateImageCodec(bytes);
+      try {
+        final frame = await codec.getNextFrame();
+        frame.image.dispose();
+      } finally {
+        codec.dispose();
+      }
+    } catch (_) {
+      throw const FormatException(
+        'Invalid visual template PNG. Choose a readable image.',
+      );
+    }
   }
 
-  Future<DesktopFlow> _restoreCopy(Map<String, dynamic> json) async {
+  Future<DesktopFlow> _restoreCopy(
+    Map<String, dynamic> json, {
+    Future<Uint8List?> Function(String)? replaceTemplate,
+  }) async {
     final original = DesktopFlow.fromJson(json);
     final copy = DesktopFlow(
       name: original.name,
       description: original.description,
       version: original.version,
       tags: original.tags,
-      trigger: original.trigger,
+      trigger: original.trigger.copyWith(armed: false),
     );
+    final images = <String, Uint8List>{};
     final templates = json['templatePngs'] as Map? ?? const {};
     final ids = <String, String>{};
     final dir = Directory(
@@ -179,14 +261,19 @@ class FlowStorageService {
         'templateImagePath': null,
       });
       final encoded = templates[node.id] as String?;
-      if (encoded != null &&
-          node.nodeType == DesktopFlowNodeType.visualTrigger) {
-        final bytes = base64Decode(encoded);
-        _checkTemplate(bytes);
-        await dir.create(recursive: true);
-        final file = File(p.join(dir.path, '$id.png'));
-        await file.writeAsBytes(bytes, flush: true);
-        clone.templateImagePath = file.path;
+      if (node.nodeType == DesktopFlowNodeType.visualTrigger &&
+          (encoded != null || node.templateImagePath?.isNotEmpty == true)) {
+        final bytes = encoded != null
+            ? base64Decode(encoded)
+            : await replaceTemplate?.call(node.label);
+        if (bytes == null) {
+          throw const FormatException(
+            'This flow is missing a visual template. Choose a replacement PNG or export it again.',
+          );
+        }
+        await _checkTemplate(bytes);
+        images[id] = bytes;
+        clone.templateImagePath = p.join(dir.path, '$id.png');
       }
       copy.nodes.add(clone);
     }
@@ -198,6 +285,14 @@ class FlowStorageService {
           'toNodeId': ids[edge.toNodeId]!,
         }),
       );
+    }
+    if (images.isNotEmpty) {
+      await dir.create(recursive: true);
+      for (final image in images.entries) {
+        await File(
+          p.join(dir.path, '${image.key}.png'),
+        ).writeAsBytes(image.value, flush: true);
+      }
     }
     return copy;
   }
@@ -244,6 +339,7 @@ class FlowStorageService {
   Future<DesktopFlow?> importFlowFromFile(
     String filePath, {
     void Function(String)? onError,
+    Future<Uint8List?> Function(String)? replaceTemplate,
   }) async {
     await _ensureInitialized();
 
@@ -256,7 +352,10 @@ class FlowStorageService {
 
       final content = await file.readAsString();
       final json = jsonDecode(content) as Map<String, dynamic>;
-      final newFlow = await _restoreCopy(json);
+      final newFlow = await _restoreCopy(
+        json,
+        replaceTemplate: replaceTemplate,
+      );
       await saveFlow(newFlow);
       _log.info(
         'FlowStorage',
@@ -325,6 +424,12 @@ class FlowStorageService {
 
         final thought =
             entry['thought']?.toString() ?? actionMap['thought']?.toString();
+        if (type == 'scroll' && _targetFromAction(actionMap) == null) {
+          onWarning?.call(
+            'Scroll has no recorded position. Select a scroll target and record this action again.',
+          );
+          return null;
+        }
         final node = _actionToFlowNode(
           actionMap,
           type,
@@ -334,11 +439,18 @@ class FlowStorageService {
           startY,
           hSpacing,
         );
-        if (node == null) continue;
+        if (node == null) {
+          skipped++;
+          continue;
+        }
 
         nodes.add(node);
         edges.add(
-          DesktopFlowEdge.create(fromNodeId: previousNodeId, toNodeId: node.id),
+          DesktopFlowEdge.create(
+            fromNodeId: previousNodeId,
+            toNodeId: node.id,
+            label: 'success',
+          ),
         );
         previousNodeId = node.id;
         actionIndex++;
@@ -361,6 +473,7 @@ class FlowStorageService {
         DesktopFlowEdge.create(
           fromNodeId: previousNodeId,
           toNodeId: doneNode.id,
+          label: 'success',
         ),
       );
 
@@ -451,10 +564,11 @@ class FlowStorageService {
           settleDelayMs: settleDelayMs,
         );
       case 'drag':
-        final startDragX = _asInt(actionMap['x']);
-        final startDragY = _asInt(actionMap['y']);
-        final endDragX = _asInt(actionMap['endX']);
-        final endDragY = _asInt(actionMap['endY']);
+        final path = DesktopFlowNode.parseDragPath(actionMap['path']);
+        final startDragX = _asInt(path?.first['x'] ?? actionMap['x']);
+        final startDragY = _asInt(path?.first['y'] ?? actionMap['y']);
+        final endDragX = _asInt(path?.last['x'] ?? actionMap['endX']);
+        final endDragY = _asInt(path?.last['y'] ?? actionMap['endY']);
         if (startDragX == null ||
             startDragY == null ||
             endDragX == null ||
@@ -466,11 +580,16 @@ class FlowStorageService {
           label: thought ?? 'Drag',
           x: x,
           y: y,
+          swipeButton: _nonEmpty(actionMap['button']),
+          swipePath: path,
           swipeStartX: startDragX,
           swipeStartY: startDragY,
           swipeEndX: endDragX,
           swipeEndY: endDragY,
-          swipeDuration: _asInt(actionMap['durationMs']) ?? 500,
+          swipeDuration: (_asInt(actionMap['durationMs']) ?? 500).clamp(
+            100,
+            5000,
+          ),
           settleDelayMs: settleDelayMs,
         );
       case 'scroll':
@@ -481,6 +600,13 @@ class FlowStorageService {
           y: y,
           target: _targetFromAction(actionMap),
           scrollDirection: actionMap['direction']?.toString() ?? 'down',
+          scrollMode: actionMap['scrollDistancePx'] != null
+              ? 'distance'
+              : 'wheel',
+          scrollDistanceSource: actionMap['scrollDistancePx'] != null
+              ? 'custom'
+              : 'arrow',
+          scrollDistance: _asDouble(actionMap['scrollDistancePx']),
           // Recorded desktop actions use 120 wheel units per click.
           scrollAmount: ((_asInt(actionMap['amount']) ?? 600).abs() / 120)
               .round()
@@ -673,7 +799,22 @@ class FlowStorageService {
         actionable.clear();
         continue;
       }
-      actionable.add(entry);
+      if (type == 'scroll' &&
+          result is Map &&
+          _targetFromAction(actionMap) == null &&
+          result['targetX'] is num &&
+          result['targetY'] is num) {
+        actionable.add({
+          ...entry,
+          'action': <String, dynamic>{
+            ...actionMap,
+            'x': result['targetX'],
+            'y': result['targetY'],
+          },
+        });
+      } else {
+        actionable.add(entry);
+      }
     }
     merged.addAll(_mergeActions(actionable));
     return merged;

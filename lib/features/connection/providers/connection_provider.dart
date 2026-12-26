@@ -1974,7 +1974,8 @@ RULES:
         _sendPromptResponse(
           transactionId,
           'failed',
-          'Could not save the flow. Check for completed, supported actions.',
+          warning ??
+              'Could not save the flow. Check for completed, supported actions.',
         );
       }
     } catch (e) {

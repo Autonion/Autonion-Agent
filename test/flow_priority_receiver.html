@@ -7,6 +7,9 @@ main { width:56vw; max-width: 750px }
 h1 {font-size:26px} input,button {font:inherit; padding:10px; border:1px solid #99afbd; border-radius:6px }
 button {cursor:pointer} #stop {background:#b32631;color:white;padding:12px 36px}
 button:disabled {opacity:.5} #state {white-space:pre-line; font:bold 16px/1.55 system-ui}
+#probe {position:absolute; top:150px; right:14px; width:210px; font-size:12px}
+#rev {display:flex;flex-direction:row-reverse;overflow:auto;width:130px}
+#rev span {flex:none;width:500px}
 #marker{position:absolute;right:0;top:0;background:black}
 </style>
 <img id="marker" src="/marker" alt="Visual check">
@@ -19,14 +22,34 @@ button:disabled {opacity:.5} #state {white-space:pre-line; font:bold 16px/1.55 s
 <tr><td hidden>7</td><td>Ada</td><td hidden>Green</td><td>a@example.test</td></tr></table>
 <input id="append" value="first" aria-label="DOM input" />
 </main>
+<div id="probe">
+<ul id="one"><li><span>Ada</span><span>Lovelace</span></li></ul>
+<ul id="many"><li class="odd">A</li><li class="even">B</li><li class="odd">C</li></ul>
+<fieldset disabled><input style="width:110px" id="locked" value="locked"><button id="blocked">Locked</button></fieldset>
+<div id="rev"><span>Reverse scroll test</span></div>
+<div id="wheel" style="position:fixed;bottom:24px;right:14px;width:230px;height:100px;overflow:auto;overscroll-behavior:contain">
+<button id="watch" style="width:210px;height:94px;user-select:none" hidden>Flow watch beacon</button><div style="height:450px"></div></div>
+</div>
 <script src="/flow-browser.js"></script>
 <script>
 const get=id=>document.getElementById(id);
 const sample=get('sample'), stopButton=get('stop');
 get('marker').style.width=512/devicePixelRatio+'px';
+get('probe').style.top=(520/devicePixelRatio)+'px';
 let wrong=0, loops=0, enters=0, edits=0, dom=false;
+let down=0,hold=0,heldCount=0,ticks=0,appearances=0,shortcuts=0;
+let dragStart,arc=0,travel=0;
+get('watch').onmousedown=e=>{dragStart=e; e.preventDefault();};
+get('watch').onmousemove=e=>{if(dragStart&&e.buttons===1)arc=Math.max(arc,dragStart.clientY-e.clientY);};
+get('watch').onmouseup=e=>{if(dragStart)travel=e.clientX-dragStart.clientX;};
+get('blocked').onclick=()=>wrong++;
+onkeyup=e=>{if(e.key==='Shift' && down){hold=performance.now()-down;down=0;}};
 get('decoy').onclick=()=>wrong++;
 onkeydown=e=>{
+ if(e.key==='Shift' && !e.repeat){down=performance.now();heldCount++;}
+ if(e.key==='j'){ticks++;e.preventDefault();}
+ if(e.key==='q'){appearances++;e.preventDefault();}
+ if(e.key==='z'){shortcuts++;e.preventDefault();}
  if(e.key==='k'){loops++;e.preventDefault();}
  if(e.key==='Enter')enters++;
 };
@@ -43,14 +66,23 @@ onload=async()=>{
  const fill=await op('fill',{selector:'#append'},{text:' second',replace:false});
  dom=fields.name==='Ada' && fields.email==='a@example.test' && !fields.id && !fields.team &&
    fields.column_2===fields.email && fill.status==='verified' && get('append').value==='first second';
+ const single=await op('extract',{selector:'#one'});
+ const striped=await op('extract',{selector:'#many'});
+ const disabled=await op('fill',{selector:'#locked'},{text:'unwanted'});
+ const blocked=await op('click',{selector:'#blocked'});
+ const reverse=await op('scroll',{selector:'#rev'},{direction:'left',distancePx:50});
+ const extras={rows:single.count,columns:single.children[0].columns.join(' '),
+   records:striped.children.map(r=>r.name).join(''),blocked:!!disabled.error&&!!blocked.error&&get('locked').value==='locked',
+   moved:reverse.moved};
  sample.focus();sample.setSelectionRange(4,4);
  async function report(){
-   const data={active:document.hasFocus(),focused:document.activeElement===sample,text:sample.value,wrong,loops,enters,edits,dom};
+   const data={active:document.hasFocus(),focused:document.activeElement===sample,text:sample.value,wrong,loops,enters,edits,dom,extras,hold,heldCount,ticks,appearances,shortcuts,travel,arc,scroll:get('wheel').scrollTop};
    get('counts').textContent='Loop passes '+loops+'   •   Unwanted clicks '+wrong+'   •   Enter '+enters;
    try{
      const phase=await (await fetch('/report',{method:'POST',body:JSON.stringify(data)})).json();
      get('state').textContent=phase.message;
      stopButton.disabled=!phase.running;
+     get('watch').hidden=!phase.beacon;
      if(!phase.finished)setTimeout(report,80);
    }catch{}
  }

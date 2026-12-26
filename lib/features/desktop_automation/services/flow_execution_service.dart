@@ -112,6 +112,16 @@ class FlowExecutionService extends ChangeNotifier {
   /// Keys like 'current_item', 'current_index', 'total_items' are set
   /// per-iteration and can be referenced in downstream nodes via
   /// the `{{variable_name}}` syntax.
+  int _actionCount = 0;
+  int _plannedActions = 0;
+  bool _isControl(DesktopFlowNode node) => const {
+    DesktopFlowNodeType.start,
+    DesktopFlowNodeType.done,
+    DesktopFlowNodeType.dataIterator,
+    DesktopFlowNodeType.repeat,
+    DesktopFlowNodeType.conditional,
+  }.contains(node.nodeType);
+
   final Map<String, String> _executionContext = {};
   final Set<String> _activeIterators = {};
   String? _lastActionDetail;
@@ -174,11 +184,23 @@ class FlowExecutionService extends ChangeNotifier {
     String startNodeId,
   ) {
     final nodesById = {for (final node in flow.nodes) node.id: node};
-    final outgoing = <String, List<String>>{};
+    // A wire is reachable only if the runner can select it. In particular,
+    // Start has no failure output and Done never runs a successor.
+    if (nodesById.length != flow.nodes.length ||
+        flow.nodes
+                .where((n) => n.nodeType == DesktopFlowNodeType.start)
+                .length !=
+            1) {
+      throw const FlowExecutionException('Use one Start and unique node IDs.');
+    }
+    final edgeIds = <String>{};
     for (final edge in flow.edges) {
-      if (nodesById.containsKey(edge.fromNodeId) &&
-          nodesById.containsKey(edge.toNodeId)) {
-        outgoing.putIfAbsent(edge.fromNodeId, () => []).add(edge.toNodeId);
+      if (!edgeIds.add(edge.id) ||
+          !nodesById.containsKey(edge.fromNodeId) ||
+          !nodesById.containsKey(edge.toNodeId)) {
+        throw const FlowExecutionException(
+          'A connection is duplicated or points to a missing node.',
+        );
       }
     }
 
@@ -187,7 +209,34 @@ class FlowExecutionService extends ChangeNotifier {
     for (var index = 0; index < queue.length; index++) {
       final nodeId = queue[index];
       if (!reachable.add(nodeId)) continue;
-      queue.addAll(outgoing[nodeId] ?? const <String>[]);
+      final node = nodesById[nodeId]!;
+      if (node.nodeType == DesktopFlowNodeType.done) continue;
+      if (node.onFailureEdgeId != null) {
+        final failure = flow.findEdge(node.onFailureEdgeId!);
+        if (failure != null && failure.fromNodeId != node.id) {
+          throw FlowExecutionException(
+            'Invalid failure connection for ${node.label}.',
+          );
+        }
+      }
+      if (node.nodeType == DesktopFlowNodeType.conditional) {
+        queue.addAll(flow.nextNodes(node.id).map((n) => n.id));
+        continue;
+      }
+      void enqueue(DesktopFlowNode? target) {
+        if (target != null) queue.add(target.id);
+      }
+
+      if (node.nodeType == DesktopFlowNodeType.repeat ||
+          node.nodeType == DesktopFlowNodeType.dataIterator) {
+        enqueue(_loopBody(node, flow));
+        enqueue(_loopDone(node, flow));
+      } else {
+        enqueue(_resolveSuccessBranch(node, flow));
+      }
+      if (node.nodeType != DesktopFlowNodeType.start) {
+        enqueue(_resolveFailureBranch(node, flow));
+      }
     }
 
     return flow.nodes
@@ -285,7 +334,7 @@ class FlowExecutionService extends ChangeNotifier {
     final stopwatch = Stopwatch()..start();
     final windowLifecycle = _windowLifecycle;
     var windowLifecycleStarted = false;
-    int stepsExecuted = 0;
+    _actionCount = 0;
 
     void emitProgress(FlowStepProgress progress) {
       _currentProgress = progress;
@@ -299,9 +348,18 @@ class FlowExecutionService extends ChangeNotifier {
           n.nodeType != DesktopFlowNodeType.start &&
           n.nodeType != DesktopFlowNodeType.done,
     );
-    final totalSteps = executableNodes.length;
+    // A loop or branch has no known action total until traversal completes.
+    _plannedActions =
+        executableNodes.any(_isControl) ||
+            flow.nodes.any((n) => flow.outgoingEdges(n.id).length > 1)
+        ? 0
+        : executableNodes.length;
+    final totalSteps = _plannedActions;
 
-    _log.info('FlowExec', 'Starting flow: "${flow.name}" ($totalSteps steps)');
+    _log.info(
+      'FlowExec',
+      'Starting flow: "${flow.name}" (${totalSteps == 0 ? 'dynamic action count' : '$totalSteps actions'})',
+    );
 
     try {
       emitProgress(
@@ -350,6 +408,12 @@ class FlowExecutionService extends ChangeNotifier {
         );
       }
 
+      final entry = _resolveSuccessBranch(startNode, flow);
+      if (entry == null || entry.nodeType == DesktopFlowNodeType.done) {
+        throw const FlowExecutionException(
+          'Connect Start to an action using its Success output.',
+        );
+      }
       _validatePaths(flow, startNode);
       if (windowLifecycle != null) {
         windowLifecycleStarted = true;
@@ -377,14 +441,14 @@ class FlowExecutionService extends ChangeNotifier {
             currentNode.nodeType == DesktopFlowNodeType.repeat;
 
         if (currentNode.nodeType != DesktopFlowNodeType.start) {
-          stepsExecuted++;
+          if (!isTraversalHandled) _actionCount++;
 
           emitProgress(
             FlowStepProgress(
               flowId: flow.id,
               status: 'step_executing',
               message: '${currentNode.label}: ${currentNode.configSummary}',
-              currentStep: stepsExecuted,
+              currentStep: _actionCount,
               totalSteps: totalSteps,
               nodeLabel: currentNode.label,
               nodeId: currentNode.id,
@@ -402,7 +466,7 @@ class FlowExecutionService extends ChangeNotifier {
                   status: 'step_completed',
                   message:
                       _lastActionDetail ?? '${currentNode.label} completed',
-                  currentStep: stepsExecuted,
+                  currentStep: _actionCount,
                   totalSteps: totalSteps,
                   nodeLabel: currentNode.label,
                   nodeId: currentNode.id,
@@ -461,22 +525,19 @@ class FlowExecutionService extends ChangeNotifier {
       stopwatch.stop();
 
       if (_stopRequested) {
-        _log.info(
-          'FlowExec',
-          'Flow stopped by user after $stepsExecuted steps',
-        );
+        _log.info('FlowExec', 'Flow stopped by user after $_actionCount steps');
         emitProgress(
           FlowStepProgress(
             flowId: flow.id,
             status: 'failed',
             message: 'Flow stopped by user',
-            currentStep: stepsExecuted,
+            currentStep: _actionCount,
             totalSteps: totalSteps,
           ),
         );
         return FlowExecutionResult(
           success: false,
-          stepsExecuted: stepsExecuted,
+          stepsExecuted: _actionCount,
           errorMessage: 'Stopped by user',
           elapsed: stopwatch.elapsed,
         );
@@ -484,7 +545,7 @@ class FlowExecutionService extends ChangeNotifier {
 
       _log.info(
         'FlowExec',
-        'Flow "${flow.name}" completed successfully ($stepsExecuted steps, ${stopwatch.elapsed.inMilliseconds}ms)',
+        'Flow "${flow.name}" completed successfully ($_actionCount steps, ${stopwatch.elapsed.inMilliseconds}ms)',
       );
 
       emitProgress(
@@ -492,14 +553,14 @@ class FlowExecutionService extends ChangeNotifier {
           flowId: flow.id,
           status: 'completed',
           message: 'Flow completed successfully',
-          currentStep: stepsExecuted,
-          totalSteps: totalSteps,
+          currentStep: _actionCount,
+          totalSteps: _actionCount,
         ),
       );
 
       return FlowExecutionResult(
         success: true,
-        stepsExecuted: stepsExecuted,
+        stepsExecuted: _actionCount,
         elapsed: stopwatch.elapsed,
       );
     } on FlowExecutionException catch (e) {
@@ -509,13 +570,13 @@ class FlowExecutionService extends ChangeNotifier {
           flowId: flow.id,
           status: 'failed',
           message: e.message,
-          currentStep: stepsExecuted,
+          currentStep: _actionCount,
           totalSteps: totalSteps,
         ),
       );
       return FlowExecutionResult(
         success: false,
-        stepsExecuted: stepsExecuted,
+        stepsExecuted: _actionCount,
         errorMessage: e.message,
         elapsed: stopwatch.elapsed,
       );
@@ -527,13 +588,13 @@ class FlowExecutionService extends ChangeNotifier {
           flowId: flow.id,
           status: 'failed',
           message: 'Unexpected error: $e',
-          currentStep: stepsExecuted,
+          currentStep: _actionCount,
           totalSteps: totalSteps,
         ),
       );
       return FlowExecutionResult(
         success: false,
-        stepsExecuted: stepsExecuted,
+        stepsExecuted: _actionCount,
         errorMessage: '$e',
         elapsed: stopwatch.elapsed,
       );
@@ -864,9 +925,12 @@ class FlowExecutionService extends ChangeNotifier {
     List<UIElement> elements,
     UITargetSelector target, {
     bool requireEditable = false,
+    bool requireEnabled = true,
   }) {
     final candidates = elements.where((element) {
-      if (element.isOffscreen || !element.isEnabled) return false;
+      if (element.isOffscreen || (requireEnabled && !element.isEnabled)) {
+        return false;
+      }
       if (_isSystemSurfaceElement(element)) return false;
       if (requireEditable && !_isEditableElement(element)) return false;
 
@@ -883,7 +947,7 @@ class FlowExecutionService extends ChangeNotifier {
     }).toList();
 
     if (candidates.isEmpty) return null;
-    if (target.mode == UITargetMode.uiaAttribute) {
+    if (!requireEnabled || target.mode == UITargetMode.uiaAttribute) {
       return _pickBestMatch(candidates, target);
     }
     return _bestElement(candidates, requireEditable: requireEditable);
@@ -1206,6 +1270,17 @@ class FlowExecutionService extends ChangeNotifier {
       throw FlowExecutionException('No keys configured for keyboard node');
     }
 
+    if (config.repeatCount < 1 ||
+        config.delayBetweenMs < 0 ||
+        config.keys.any((key) => key.trim().isEmpty)) {
+      throw const FlowExecutionException(
+        'Enter valid keys, a positive repeat count and a non-negative delay.',
+      );
+    }
+    final hold = config.holdDurationMs ?? 500;
+    if (config.action == KeyboardActionType.hold && hold < 1) {
+      throw const FlowExecutionException('Hold duration must be positive.');
+    }
     for (int i = 0; i < config.repeatCount; i++) {
       if (_stopRequested) break;
 
@@ -1217,20 +1292,22 @@ class FlowExecutionService extends ChangeNotifier {
           break;
 
         case KeyboardActionType.hold:
-          // Hold is a press with extended duration
           await _dispatchInput(
-            DesktopAction(
-              type: 'hotkey',
-              keys: config.keys,
-              durationMs: config.holdDurationMs ?? 500,
-            ),
+            DesktopAction(type: 'key_down', keys: config.keys),
           );
+          try {
+            await _delayInterruptibly(Duration(milliseconds: hold));
+          } finally {
+            // Stop blocks new input, but must never suppress cleanup.
+            await _input.execute(
+              DesktopAction(type: 'key_up', keys: config.keys),
+            );
+          }
           break;
 
         case KeyboardActionType.release:
-          // Release previously held keys
           await _dispatchInput(
-            DesktopAction(type: 'hotkey', keys: config.keys),
+            DesktopAction(type: 'key_up', keys: config.keys),
           );
           break;
 
@@ -1627,7 +1704,22 @@ class FlowExecutionService extends ChangeNotifier {
                 : 0);
       }
     }
-    if (x != null && x == endX && y == endY) {
+    final path = !browser && node.swipeMode == 'drag' ? node.swipePath : null;
+    if (path != null &&
+        (path.length < 2 ||
+            path.first['x']?.round() != x ||
+            path.first['y']?.round() != y ||
+            path.last['x']?.round() != endX ||
+            path.last['y']?.round() != endY)) {
+      throw const FlowExecutionException(
+        'Recorded drag path does not match the selected points.',
+      );
+    }
+    if (x != null &&
+        x == endX &&
+        y == endY &&
+        (path == null ||
+            path.every((p) => p['x']?.round() == x && p['y']?.round() == y))) {
       throw FlowExecutionException('Swipe Start and End must be different.');
     }
     if (_stopRequested) throw FlowExecutionException('Stopped by user');
@@ -1680,6 +1772,8 @@ class FlowExecutionService extends ChangeNotifier {
           amount: x == null ? distance : null,
           durationMs: duration,
           coordinateSpace: 'screen',
+          path: path,
+          button: node.swipeMode == 'drag' ? node.swipeButton : null,
           swipePermit: permit.path,
         ),
       );
@@ -1741,10 +1835,18 @@ class FlowExecutionService extends ChangeNotifier {
     return targetNode;
   }
 
+  UIElement? visibleTarget(List<UIElement> elements, UITargetSelector? target) {
+    if (target == null || !target.isDesktopSelector) {
+      throw const FlowExecutionException('Choose a desktop target first.');
+    }
+    return _findElementInList(elements, target, requireEnabled: false);
+  }
+
   Future<bool> _evaluateCondition(DesktopFlowNode node) async {
     final operator =
         node.conditionOperator ?? node.conditionAttribute ?? 'element_exists';
-    final element = await _findCurrentElement(node.target);
+    final screen = await _getFlowScreenState(AutomationTier.accessibilityOnly);
+    final element = visibleTarget(screen.elements, node.target);
 
     switch (operator) {
       case 'element_exists':
@@ -1923,6 +2025,15 @@ class FlowExecutionService extends ChangeNotifier {
       );
     }
 
+    final output = (node.detectOutputKey ?? 'detected_element').trim();
+    if ((action == 'count' || action == 'extract_text') &&
+        (output.isEmpty ||
+            output.contains(RegExp(r'[{}]')) ||
+            const {'current_index', 'total_items'}.contains(output))) {
+      throw const FlowExecutionException(
+        'Choose a valid UI Detect output key.',
+      );
+    }
     // For actions that need a match (click_first, extract_text), poll
     // until the element appears — just like _waitForTargetElement does
     // for regular click nodes. This handles timing issues where the
@@ -1996,7 +2107,7 @@ class FlowExecutionService extends ChangeNotifier {
 
       case 'count':
         _log.info('FlowExec', 'UI Detect: Count = ${matches.length}');
-        // Store in context for downstream conditional nodes
+        _executionContext[output] = matches.length.toString();
         break;
 
       case 'extract_text':
@@ -2006,8 +2117,9 @@ class FlowExecutionService extends ChangeNotifier {
           );
         }
         final textElement = _pickBestMatch(matches, node.target!);
-        final text = textElement.name;
-        _log.info('FlowExec', 'UI Detect: Extracted text = "$text"');
+        _executionContext[output] = (textElement.value ?? '').isNotEmpty
+            ? textElement.value!
+            : textElement.name;
         break;
 
       case 'wait_until_visible':
@@ -2099,36 +2211,11 @@ class FlowExecutionService extends ChangeNotifier {
       case UITargetMode.browserDom:
         return false;
       case UITargetMode.coordinate:
-        return true; // Coordinate mode doesn't filter by attributes
+        return _matchesCoordinateTarget(element, target);
       case UITargetMode.stableId:
         return target.stableId != null && element.stableId == target.stableId;
       case UITargetMode.uiaAttribute:
-        // If no attributes are set, match nothing (safety net)
-        if (!target.hasAnyAttribute) return false;
-        if (target.name != null && target.name!.isNotEmpty) {
-          if (!element.name.toLowerCase().contains(
-            target.name!.toLowerCase(),
-          )) {
-            return false;
-          }
-        }
-        if (target.role != null && target.role!.isNotEmpty) {
-          if (element.role.toLowerCase() != target.role!.toLowerCase()) {
-            return false;
-          }
-        }
-        if (target.automationId != null && target.automationId!.isNotEmpty) {
-          if (element.automationId != target.automationId) {
-            return false;
-          }
-        }
-        if (target.className != null && target.className!.isNotEmpty) {
-          if (element.className?.toLowerCase() !=
-              target.className!.toLowerCase()) {
-            return false;
-          }
-        }
-        return true;
+        return _matchesAttributes(element, target);
     }
   }
 
@@ -2421,14 +2508,14 @@ class FlowExecutionService extends ChangeNotifier {
   ) async {
     DesktopFlowNode? current = first;
     final visited = <String>{};
-    final recordProgress = _currentProgress;
+
     void emitBodyProgress(DesktopFlowNode step, String status, String message) {
       final progress = FlowStepProgress(
         flowId: flow.id,
         status: status,
         message: message,
-        currentStep: recordProgress?.currentStep ?? 0,
-        totalSteps: recordProgress?.totalSteps ?? 0,
+        currentStep: _actionCount,
+        totalSteps: _plannedActions,
         nodeId: step.id,
         nodeLabel: step.label,
       );
@@ -2450,6 +2537,7 @@ class FlowExecutionService extends ChangeNotifier {
         );
       }
       final step = current;
+      if (!_isControl(step)) _actionCount++;
       emitBodyProgress(step, 'step_executing', step.label);
       _checkStopped();
       try {

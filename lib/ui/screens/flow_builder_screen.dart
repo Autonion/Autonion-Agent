@@ -16,6 +16,7 @@ import '../theme/app_colors.dart';
 import '../widgets/browser_target_editor.dart';
 import '../widgets/flow_tooltip.dart';
 import '../../features/desktop_automation/services/flow_execution_service.dart';
+import '../../features/desktop_automation/services/flow_trigger_service.dart';
 
 /// Production-grade visual flow builder with infinite canvas, draggable nodes,
 /// edge drawing, node palette, and configuration panel.
@@ -308,6 +309,25 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
   }
 
   Widget _buildTriggerChip(FlowTrigger trigger) {
+    if (!getIt.isRegistered<FlowTriggerService>()) {
+      return _triggerButton(trigger);
+    }
+    final runtime = getIt<FlowTriggerService>();
+    final id = context.read<FlowBuilderProvider>().currentFlow!.id;
+    return ListenableBuilder(
+      listenable: runtime,
+      builder: (context, _) {
+        final issue = runtime.issue(id);
+        if (issue == null) return _triggerButton(trigger);
+        return Tooltip(
+          message: issue,
+          child: _triggerButton(trigger, warning: true),
+        );
+      },
+    );
+  }
+
+  Widget _triggerButton(FlowTrigger trigger, {bool warning = false}) {
     return InkWell(
       onTap: () => _showTriggerDialog(context),
       borderRadius: BorderRadius.circular(8),
@@ -322,9 +342,9 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
-              _triggerIcon(trigger.type),
+              warning ? Icons.warning_amber : _triggerIcon(trigger.type),
               size: 14,
-              color: AppColors.secondary,
+              color: warning ? AppColors.warning : AppColors.secondary,
             ),
             const SizedBox(width: 6),
             Flexible(
@@ -627,18 +647,22 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
                           isConnectionSource: isConnectionSource,
                           portOffsetX: _nodeWidth / 2 - 16,
                         ),
-                        const SizedBox(width: 8),
-                        _buildOutputPort(
-                          provider: provider,
-                          node: node,
-                          label:
-                              node.nodeType == DesktopFlowNodeType.conditional
-                              ? 'false'
-                              : 'failure',
-                          color: AppColors.error,
-                          isConnectionSource: isConnectionSource,
-                          portOffsetX: _nodeWidth / 2 + 16,
-                        ),
+                        if (node.nodeType == DesktopFlowNodeType.start)
+                          const SizedBox(width: 32)
+                        else ...[
+                          const SizedBox(width: 8),
+                          _buildOutputPort(
+                            provider: provider,
+                            node: node,
+                            label:
+                                node.nodeType == DesktopFlowNodeType.conditional
+                                ? 'false'
+                                : 'failure',
+                            color: AppColors.error,
+                            isConnectionSource: isConnectionSource,
+                            portOffsetX: _nodeWidth / 2 + 16,
+                          ),
+                        ],
                       ],
                     )
             else
@@ -1862,7 +1886,9 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  node.hasUnlockPassword
+                  provider.hasPendingPassword(node.id)
+                      ? 'Password change pending. Save flow to apply.'
+                      : node.hasUnlockPassword
                       ? 'Password saved securely (DPAPI)'
                       : 'No password saved yet',
                   style: TextStyle(
@@ -1882,6 +1908,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
         // Password input
         _UnlockPasswordField(
+          key: ValueKey(node.id),
           hasPassword: node.hasUnlockPassword,
           onSave: (password) => provider.saveUnlockPassword(node.id, password),
           onClear: () async {
@@ -2782,7 +2809,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
         // Action type
         DropdownButtonFormField<KeyboardActionType>(
-          value: config.action,
+          initialValue: config.action,
           dropdownColor: AppColors.surfaceElevated,
           style: const TextStyle(color: AppColors.textPrimary, fontSize: 13),
           decoration: InputDecoration(
@@ -2821,13 +2848,39 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
         const SizedBox(height: 8),
 
-        // Repeat count
+        if (config.action == KeyboardActionType.hold) ...[
+          _configField(
+            'Hold duration (ms)',
+            (config.holdDurationMs ?? 500).toString(),
+            (val) {
+              node.keyboardConfig = KeyboardNodeConfig(
+                keys: config.keys,
+                action: config.action,
+                holdDurationMs: int.tryParse(val) ?? 0,
+                repeatCount: config.repeatCount,
+                delayBetweenMs: config.delayBetweenMs,
+              );
+              provider.updateNode(node);
+            },
+            isNumber: true,
+          ),
+          if ((config.holdDurationMs ?? 500) < 1)
+            const Text(
+              'Duration must be at least 1 ms.',
+              style: TextStyle(color: AppColors.error),
+            ),
+        ],
+        if (config.repeatCount < 1)
+          const Text(
+            'Repeat count must be at least 1.',
+            style: TextStyle(color: AppColors.error),
+          ),
         _configField('Repeat count', config.repeatCount.toString(), (val) {
           node.keyboardConfig = KeyboardNodeConfig(
             keys: config.keys,
             action: config.action,
             holdDurationMs: config.holdDurationMs,
-            repeatCount: int.tryParse(val) ?? 1,
+            repeatCount: int.tryParse(val) ?? 0,
             delayBetweenMs: config.delayBetweenMs,
           );
           provider.updateNode(node);
@@ -3317,6 +3370,10 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           ],
           onChanged: (mode) {
             if (mode == null) return;
+            if (node.swipeMode != mode) {
+              node.swipePath = null;
+              node.swipeButton = null;
+            }
             node.swipeMode = mode;
             provider.updateNode(node);
           },
@@ -3328,6 +3385,10 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
               ? browser
                     ? 'Swipe up to scroll down. Wheel input is sent at the element center.'
                     : 'Scroll at Start. Swipe up to scroll down. Every 120 px of travel sends one wheel notch.'
+              : !browser &&
+                    node.swipeButton != null &&
+                    node.swipeButton != 'left'
+              ? 'Recorded drag with the ${node.swipeButton} mouse button.'
               : 'Hold the left mouse button to select text or drag an item.',
           style: const TextStyle(color: AppColors.textMuted, fontSize: 11),
         ),
@@ -3427,6 +3488,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
                 const SizedBox(height: 6),
                 InkWell(
                   onTap: () {
+                    node.swipePath = null;
                     node.swipeStartX = null;
                     node.swipeStartY = null;
                     node.swipeEndX = null;
@@ -3456,7 +3518,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           ),
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
-            value:
+            initialValue:
                 {
                   'up',
                   'down',
@@ -3536,6 +3598,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
       final result = await provider.selectSwipePoints();
       if (result == null || !mounted) return;
 
+      node.swipePath = null;
       node.swipeStartX = (result['startX'] as num?)?.toInt();
       node.swipeStartY = (result['startY'] as num?)?.toInt();
       node.swipeEndX = (result['endX'] as num?)?.toInt();
@@ -3844,7 +3907,9 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 2),
                   child: Text(
-                    '${prog.currentStep}/${prog.totalSteps}  ${prog.message}',
+                    prog.totalSteps == 0
+                        ? '${prog.currentStep} actions  ${prog.message}'
+                        : '${prog.currentStep}/${prog.totalSteps}  ${prog.message}',
                     style: TextStyle(
                       color: prog.status == 'failed'
                           ? AppColors.error
@@ -3868,142 +3933,145 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
   //  TRIGGER DIALOG
   // ═══════════════════════════════════════════════════════
 
-  void _showTriggerDialog(BuildContext context) {
-    final provider = Provider.of<FlowBuilderProvider>(context, listen: false);
+  Future<void> _showTriggerDialog(BuildContext context) async {
+    final provider = context.read<FlowBuilderProvider>();
     final flow = provider.currentFlow;
     if (flow == null) return;
-
-    var trigger = flow.trigger;
-    final hotkeyCtrl = TextEditingController(text: trigger.hotkeyCombo ?? '');
-    final intervalCtrl = TextEditingController(
-      text: (trigger.scheduleIntervalMs ?? 60000).toString(),
-    );
-
-    showDialog(
+    final original = flow.trigger;
+    var type = original.type;
+    var enabled = original.automatic;
+    var match = original.elementMatch;
+    String? error;
+    var combo = original.hotkeyCombo ?? '';
+    var interval = (original.scheduleIntervalMs ?? 60000).toString();
+    final issue = getIt.isRegistered<FlowTriggerService>()
+        ? getIt<FlowTriggerService>().issue(flow.id)
+        : null;
+    final updated = await showDialog<FlowTrigger>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: AppColors.surface,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: AppColors.border),
-          ),
-          title: const Text(
-            'Flow Trigger',
-            style: TextStyle(color: AppColors.textPrimary),
-          ),
-          content: SizedBox(
-            width: 400,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ...FlowTriggerType.values.map((type) {
-                  return RadioListTile<FlowTriggerType>(
-                    title: Text(
-                      type.displayName,
-                      style: const TextStyle(
-                        color: AppColors.textPrimary,
-                        fontSize: 14,
+        builder: (ctx, refresh) {
+          return AlertDialog(
+            backgroundColor: AppColors.surface,
+            title: const Text('Flow Trigger'),
+            scrollable: true,
+            content: SizedBox(
+              width: 410,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final option in FlowTriggerType.values)
+                    ListTile(
+                      leading: Icon(
+                        type == option
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_off,
+                        color: AppColors.primary,
                       ),
+                      title: Text(option.displayName),
+                      dense: true,
+                      onTap: () => refresh(() {
+                        type = option;
+                        error = null;
+                      }),
                     ),
-                    value: type,
-                    groupValue: trigger.type,
-                    activeColor: AppColors.primary,
-                    onChanged: (val) {
-                      setDialogState(() {
-                        trigger = trigger.copyWith(type: val);
-                      });
-                    },
-                  );
-                }),
-                if (trigger.type == FlowTriggerType.hotkey) ...[
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: hotkeyCtrl,
-                    style: const TextStyle(color: AppColors.textPrimary),
-                    decoration: InputDecoration(
-                      labelText: 'Hotkey combo',
-                      labelStyle: const TextStyle(
-                        color: AppColors.textSecondary,
+                  if (type == FlowTriggerType.hotkey)
+                    TextFormField(
+                      key: const ValueKey('combo'),
+                      initialValue: combo,
+                      decoration: _inputDecoration(
+                        label: 'Hotkey combo (e.g. ctrl+shift+f8)',
                       ),
-                      hintText: 'e.g. ctrl+shift+f1',
-                      hintStyle: const TextStyle(color: AppColors.textMuted),
-                      filled: true,
-                      fillColor: AppColors.surfaceVariant,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.border),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.border),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.primary),
-                      ),
+                      onChanged: (s) => combo = s,
                     ),
-                  ),
+                  if (type == FlowTriggerType.scheduled)
+                    TextFormField(
+                      key: const ValueKey('interval'),
+                      initialValue: interval,
+                      keyboardType: TextInputType.number,
+                      decoration: _inputDecoration(
+                        label: 'Interval (milliseconds)',
+                      ),
+                      onChanged: (s) => interval = s,
+                    ),
+                  if (type == FlowTriggerType.elementAppear) ...[
+                    if (match != null)
+                      Text('Current target: ${match!.summary}'),
+                    TextFormField(
+                      key: const ValueKey('element'),
+                      initialValue: match?.name ?? '',
+                      decoration: _inputDecoration(
+                        label: 'Element name contains',
+                      ),
+                      onChanged: (s) {
+                        match = UITargetSelector.fromAttributes(name: s.trim());
+                      },
+                    ),
+                    const Text(
+                      'Entering a name replaces the current selector. The active window is checked once a second. A visible match runs once until it disappears.',
+                    ),
+                  ],
+                  if (type != FlowTriggerType.manual) ...[
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Enable automatic runs'),
+                      value: enabled,
+                      onChanged: (value) => refresh(() {
+                        enabled = value;
+                        error = null;
+                      }),
+                    ),
+                    const Text(
+                      'Save the flow to apply. Runs while the Agent is open and can send input to the foreground app. Stop or a failed run pauses this trigger until you save it again or restart.',
+                    ),
+                  ],
+                  if (error != null || issue != null)
+                    Text(
+                      error ?? issue!,
+                      style: const TextStyle(color: AppColors.warning),
+                    ),
                 ],
-                if (trigger.type == FlowTriggerType.scheduled) ...[
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: intervalCtrl,
-                    style: const TextStyle(color: AppColors.textPrimary),
-                    keyboardType: TextInputType.number,
-                    decoration: InputDecoration(
-                      labelText: 'Interval (milliseconds)',
-                      labelStyle: const TextStyle(
-                        color: AppColors.textSecondary,
-                      ),
-                      filled: true,
-                      fillColor: AppColors.surfaceVariant,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.border),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.border),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.primary),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text(
-                'Cancel',
-                style: TextStyle(color: AppColors.textSecondary),
               ),
             ),
-            FilledButton(
-              onPressed: () {
-                final finalTrigger = FlowTrigger(
-                  type: trigger.type,
-                  hotkeyCombo: hotkeyCtrl.text.trim().isNotEmpty
-                      ? hotkeyCtrl.text.trim()
-                      : null,
-                  scheduleIntervalMs: int.tryParse(intervalCtrl.text),
-                  enabled: true,
-                );
-                provider.updateFlowTrigger(finalTrigger);
-                Navigator.pop(ctx);
-              },
-              style: FilledButton.styleFrom(backgroundColor: AppColors.primary),
-              child: const Text('Apply'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final trigger = FlowTrigger(
+                    type: type,
+                    elementMatch: match,
+                    enabled: type == FlowTriggerType.manual || enabled,
+                    armed: type != FlowTriggerType.manual && enabled,
+                    hotkeyCombo: combo.trim().isEmpty ? null : combo.trim(),
+                    scheduleIntervalMs:
+                        interval ==
+                                (original.scheduleIntervalMs ?? 60000)
+                                    .toString() &&
+                            type != FlowTriggerType.scheduled
+                        ? original.scheduleIntervalMs
+                        : int.tryParse(interval),
+                  );
+                  final validation = FlowTriggerService.validate(trigger);
+                  if (validation != null) {
+                    refresh(() => error = validation);
+                    return;
+                  }
+                  Navigator.pop(ctx, trigger);
+                },
+                child: const Text('Apply'),
+              ),
+            ],
+          );
+        },
       ),
     );
+    if (mounted && identical(flow, provider.currentFlow) && updated != null) {
+      provider.updateFlowTrigger(updated);
+    }
   }
 
   // ═══════════════════════════════════════════════════════
@@ -4040,7 +4108,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: DropdownButtonFormField<T>(
-        value: value,
+        initialValue: value,
         isExpanded: true,
         dropdownColor: AppColors.surfaceElevated,
         style: const TextStyle(color: AppColors.textPrimary, fontSize: 13),
@@ -4894,6 +4962,7 @@ class _UnlockPasswordField extends StatefulWidget {
   final Future<void> Function() onClear;
 
   const _UnlockPasswordField({
+    super.key,
     required this.hasPassword,
     required this.onSave,
     required this.onClear,
@@ -4935,14 +5004,14 @@ class _UnlockPasswordFieldState extends State<_UnlockPasswordField> {
     setState(() => _saving = true);
     try {
       final ok = await widget.onSave(_controller.text);
-      _controller.clear();
       if (mounted) {
+        _controller.clear();
         messenger.showSnackBar(
           SnackBar(
             content: Text(
               ok
-                  ? 'Password saved securely and provisioned for pre-login unlock'
-                  : 'Password saved locally, but pre-login unlock sync failed. Ensure the Autonion Unlock service is running.',
+                  ? 'Save the flow to apply the password.'
+                  : 'Could not stage this password.',
             ),
             backgroundColor: ok ? null : AppColors.warning,
           ),
@@ -5037,7 +5106,7 @@ class _UnlockPasswordFieldState extends State<_UnlockPasswordField> {
                           color: Colors.white,
                         ),
                       )
-                    : const Text('Save Password'),
+                    : const Text('Apply Password'),
               ),
             ),
             if (widget.hasPassword) ...[
@@ -5048,7 +5117,9 @@ class _UnlockPasswordFieldState extends State<_UnlockPasswordField> {
                   await widget.onClear();
                   if (mounted) {
                     messenger.showSnackBar(
-                      const SnackBar(content: Text('Password cleared')),
+                      const SnackBar(
+                        content: Text('Save the flow to clear the password.'),
+                      ),
                     );
                   }
                 },

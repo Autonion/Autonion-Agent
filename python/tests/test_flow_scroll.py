@@ -204,6 +204,7 @@ class ScrollTests(unittest.TestCase):
         self.agent._is_foreground_window = Mock(return_value=True)
         self.agent._get_window_rect = Mock(return_value=(-800, 50, 0, 650))
         result = self.prepare({'scrollTarget': self.binding})
+        self.agent._activate_window.assert_called_once_with(55, restore_if_minimized=True, persist_topmost=False)
         self.assertEqual(result[:3], (-400, 350, 55))
         self.mouse.moveTo.assert_called_once_with(-400, 350, duration=0.08)
         self.agent._get_window_rect.return_value = (0, 0, 900, 600)

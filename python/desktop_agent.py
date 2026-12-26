@@ -6,6 +6,7 @@ import time
 import io
 import hashlib
 import ctypes
+import threading
 import subprocess
 import uuid
 import re
@@ -62,8 +63,57 @@ WINDOW_SCAN_SKIP_PROCESS_NAMES = {
 }
 
 
+class FlowHotkeys:
+    """Only register requested combinations. Win32 ties each one to its message thread."""
+    def __init__(self, bindings):
+        self.bindings = bindings
+        self.stop = threading.Event()
+        self.ready = threading.Event()
+        self.conflicts = []
+        self.latest = None
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        if not self.ready.wait(3):
+            self.stop.set()
+            raise RuntimeError("Flow shortcuts did not start")
+
+    def _run(self):
+        user = ctypes.windll.user32
+        registered = {}
+        try:
+            for index, item in enumerate(self.bindings, 1):
+                # MOD_NOREPEAT prevents repeated runs while the key is held.
+                if user.RegisterHotKey(None, index, int(item["modifiers"]) | 0x4000, int(item["vk"])):
+                    registered[index] = item["id"]
+                else:
+                    self.conflicts.append(item["id"])
+            self.ready.set()
+            msg = wintypes.MSG()
+            while not self.stop.wait(0.025):
+                while user.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1):
+                    if msg.wParam in registered:
+                        with self.lock:
+                            self.latest = (registered[msg.wParam], time.monotonic())
+        finally:
+            for index in registered:
+                user.UnregisterHotKey(None, index)
+
+    def take(self):
+        with self.lock:
+            event, self.latest = self.latest, None
+        if event and time.monotonic() - event[1] < 0.8:
+            return event[0]
+        return None
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(2)
+
+
 class DesktopAgent:
     def __init__(self):
+        self.flow_hotkeys = None
         self._enable_dpi_awareness()
         self._configure_win32_api()
         auto.SetGlobalSearchTimeout(1.0)
@@ -96,6 +146,20 @@ class DesktopAgent:
 
                 if action == "ping":
                     self.send_response(cmd_id, success=True, data="pong")
+                elif action == "flow_hotkeys":
+                    bindings = command["payload"]["bindings"]
+                    if self.flow_hotkeys and self.flow_hotkeys.bindings != bindings:
+                        self.flow_hotkeys.close()
+                        self.flow_hotkeys = None
+                    if bindings and not self.flow_hotkeys:
+                        self.flow_hotkeys = FlowHotkeys(bindings)
+                    worker = self.flow_hotkeys
+                    self.send_response(cmd_id, success=True, data={
+                        "pressed": worker.take() if worker else None,
+                        "conflicts": worker.conflicts if worker else [],
+                    })
+                elif action == "observe_flow_target":
+                    self.send_response(cmd_id, success=True, data=self._observe_flow_target())
                 elif action == "get_screen_state":
                     self.handle_get_screen_state(command)
                 elif action == "execute_action":
@@ -145,6 +209,25 @@ class DesktopAgent:
 
         sys.stdout.write(json.dumps(response) + "\n")
         sys.stdout.flush()
+
+    def _observe_flow_target(self):
+        # Background observations must not replace the node ids or launch
+        # target in use by an interactive picker or a manual automation.
+        saved = (self.node_cache, self.active_window_info, self.last_tree_truncated,
+                 self.last_target_window_handle, self.last_target_window_info)
+        try:
+            self.node_cache = {}
+            elements = self._get_accessibility_tree({"foregroundOnly": True})
+            info = self.active_window_info
+            hwnd = info.get("handle") or info.get("hwnd")
+            if info.get("source") != "foreground" or (
+                    sys.platform == "win32" and (not hwnd or not self._is_foreground_window(hwnd))):
+                return {"elements": [], "observationComplete": False}
+            return {"elements": elements, "observationComplete": not self.last_tree_truncated,
+                    "activeWindowSource": "foreground", "activeWindowProcessId": info.get("processId")}
+        finally:
+            (self.node_cache, self.active_window_info, self.last_tree_truncated,
+             self.last_target_window_handle, self.last_target_window_info) = saved
 
     def handle_get_screen_state(self, command):
         payload = command.get("payload", {})
@@ -249,6 +332,22 @@ class DesktopAgent:
                 self._type_text(str(payload.get("text") or ""))
             elif action_type == "scroll":
                 action_result = self._scroll(payload)
+            elif action_type in ("key_down", "key_up"):
+                keys = [str(key).lower() for key in payload.get("keys") or []]
+                if not keys or any(key not in pyautogui.KEYBOARD_KEYS for key in keys):
+                    raise ValueError("Unknown keyboard key")
+                held = []
+                try:
+                    if action_type == "key_down":
+                        for key in keys:
+                            pyautogui.keyDown(key, _pause=False)
+                            held.append(key)
+                    else:
+                        held = keys
+                finally:
+                    if action_type == "key_up" or len(held) != len(keys):
+                        for key in reversed(held):
+                            pyautogui.keyUp(key, _pause=False)
             elif action_type == "hotkey":
                 if payload.get("requiredFocusId"):
                     self._require_input_focus(payload["requiredFocusId"])
@@ -613,6 +712,15 @@ class DesktopAgent:
                 pass
             return control, self._control_window_info(control, source="foreground")
 
+        if payload.get("foregroundOnly"):
+            hwnd = self._get_foreground_top_level_hwnd()
+            if hwnd and self._is_automation_target_window(hwnd):
+                control = self._control_from_hwnd(hwnd)
+                if control:
+                    info = self._describe_window(hwnd) or {}
+                    return control, dict(info, handle=hwnd, source="foreground")
+            return None, {}
+
         preferred_hwnd = self._coerce_hwnd(
             payload.get("windowHandle") or payload.get("hwnd")
         )
@@ -804,7 +912,7 @@ class DesktopAgent:
             return True
         return False
 
-    def _activate_window(self, hwnd, restore_if_minimized=False):
+    def _activate_window(self, hwnd, restore_if_minimized=False, *, persist_topmost=True):
         hwnd = self._root_hwnd(hwnd)
         if not hwnd or not self._is_automation_target_window(hwnd, allow_minimized=restore_if_minimized):
             return False
@@ -820,7 +928,10 @@ class DesktopAgent:
 
         self._allow_foreground_activation()
         user32.BringWindowToTop(hwnd)
-        self._pulse_alt_key()
+        # Alt transfers focus from the document to Chrome's menu bar. Do not
+        # disturb an already foreground window between flow actions.
+        if not self._is_foreground_window(hwnd):
+            self._pulse_alt_key()
         user32.SetForegroundWindow(hwnd)
         activated = self._is_foreground_window(hwnd)
 
@@ -856,7 +967,7 @@ class DesktopAgent:
                     except Exception:
                         pass
 
-        frontmost = self._raise_window_to_front(hwnd, allow_persist_topmost=True)
+        frontmost = self._raise_window_to_front(hwnd, allow_persist_topmost=persist_topmost)
         foreground = self._is_foreground_window(hwnd)
         kept_topmost = self.automation_topmost_window_handle == hwnd
         eprint(
@@ -1153,6 +1264,9 @@ class DesktopAgent:
 
         root = auto.GetRootControl()
         scan_root, scan_info = self._select_accessibility_scan_root(root, payload)
+        if not scan_root and payload.get("foregroundOnly"):
+            self.last_tree_truncated = True
+            return []
         if not scan_root:
             scan_root = root
             scan_info = self._control_window_info(root, source="desktopFallback")
@@ -1568,7 +1682,7 @@ class DesktopAgent:
                     or self._get_window_process_id(hwnd) != int(binding["processId"])
                     or self._get_window_class_name(hwnd) != binding.get("windowClass")):
                 raise RuntimeError("The saved scroll window is no longer available. Pick its markers again.")
-            if not self._activate_window(hwnd, restore_if_minimized=True):
+            if not self._activate_window(hwnd, restore_if_minimized=True, persist_topmost=False):
                 raise RuntimeError("Could not focus the selected scroll window")
             rect = self._get_window_rect(hwnd)
             old = binding["windowRect"]
@@ -1586,7 +1700,7 @@ class DesktopAgent:
             else:
                 x, y = pyautogui.position()
                 hwnd = self._root_hwnd(user32.GetForegroundWindow())
-            if not hwnd or not self._activate_window(hwnd, restore_if_minimized=True):
+            if not hwnd or not self._activate_window(hwnd, restore_if_minimized=True, persist_topmost=False):
                 raise RuntimeError("Could not focus the selected scroll window")
             if payload.get("targetStableId") or payload.get("targetIndex") is not None:
                 x, y = self._resolve_point(payload)
@@ -2051,7 +2165,8 @@ class DesktopAgent:
                     raise ValueError("drag path point is missing x or y")
                 x = int(round(float(x)))
                 y = int(round(float(y)))
-                x, y = self._map_screenshot_point_if_needed(x, y)
+                if payload.get("coordinateSpace") != "screen":
+                    x, y = self._map_screenshot_point_if_needed(x, y)
                 self._assert_point_in_virtual_desktop(x, y)
                 points.append((x, y))
             if len(points) < 2:

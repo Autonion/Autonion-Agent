@@ -407,14 +407,7 @@ class _FlowCard extends StatelessWidget {
                     child: SizedBox(
                       height: 32,
                       child: FilledButton.icon(
-                        onPressed: () async {
-                          provider.openFlow(flow.id);
-                          // Small delay to ensure flow is loaded before running
-                          await Future.delayed(
-                            const Duration(milliseconds: 100),
-                          );
-                          provider.runFlow();
-                        },
+                        onPressed: () => provider.openFlow(flow.id, run: true),
                         icon: const Icon(Icons.play_arrow, size: 14),
                         label: const Text('Run', style: TextStyle(fontSize: 12)),
                         style: FilledButton.styleFrom(
