@@ -3126,7 +3126,9 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
     FlowBuilderProvider provider,
     DesktopFlowNode node,
   ) {
+    final browser = node.usesBrowserSwipe;
     final hasEndpoints =
+        !browser &&
         node.swipeStartX != null &&
         node.swipeStartY != null &&
         node.swipeEndX != null &&
@@ -3134,25 +3136,117 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
     return Column(
       children: [
-        // ── Pick on Screen button ──
-        SizedBox(
-          width: double.infinity,
-          child: ElevatedButton.icon(
-            icon: const Icon(Icons.my_location, size: 16),
-            label: Text(
-              hasEndpoints ? 'Re-pick Swipe on Screen' : 'Pick Swipe on Screen',
+        _buildDropdown<String>(
+          label: 'Execution mode',
+          value: node.swipeExecution,
+          items: [
+            const DropdownMenuItem(value: 'auto', child: Text('Auto')),
+            const DropdownMenuItem(
+              value: 'native',
+              child: Text('Desktop Native'),
             ),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppColors.primary,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
+            const DropdownMenuItem(
+              value: 'browser',
+              child: Text('Browser Extension'),
+            ),
+            if (!{'auto', 'native', 'browser'}.contains(node.swipeExecution))
+              DropdownMenuItem(
+                value: node.swipeExecution,
+                child: const Text('Choose execution mode'),
               ),
-            ),
-            onPressed: () => _pickSwipeOnScreen(provider, node),
-          ),
+          ],
+          onChanged: (value) {
+            if (value == null) return;
+            node.swipeExecution = value;
+            provider.updateNode(node);
+          },
         ),
+        if (node.swipeExecution == 'auto')
+          _buildDropdown<String>(
+            label: 'Swipe target',
+            value: browser ? 'browser' : 'screen',
+            items: const [
+              DropdownMenuItem(value: 'screen', child: Text('Desktop screen')),
+              DropdownMenuItem(
+                value: 'browser',
+                child: Text('Browser element'),
+              ),
+            ],
+            onChanged: (value) {
+              if (value == null) return;
+              node.target = value == 'browser'
+                  ? const UITargetSelector(mode: UITargetMode.browserDom)
+                  : null;
+              provider.updateNode(node);
+            },
+          ),
+        _buildDropdown<String>(
+          label: 'Gesture',
+          value: node.swipeMode,
+          items: [
+            const DropdownMenuItem(value: 'touch', child: Text('Touch swipe')),
+            const DropdownMenuItem(value: 'drag', child: Text('Mouse drag')),
+            const DropdownMenuItem(
+              value: 'wheel',
+              child: Text('Trackpad-style scroll'),
+            ),
+            if (!{'touch', 'drag', 'wheel'}.contains(node.swipeMode))
+              DropdownMenuItem(
+                value: node.swipeMode,
+                child: const Text('Choose a gesture'),
+              ),
+          ],
+          onChanged: (mode) {
+            if (mode == null) return;
+            node.swipeMode = mode;
+            provider.updateNode(node);
+          },
+        ),
+        Text(
+          node.swipeMode == 'touch'
+              ? 'Move one finger across the screen. Swipe up to read further down a page.'
+              : node.swipeMode == 'wheel'
+              ? browser
+                    ? 'Swipe up to scroll down. Wheel input is sent at the element center.'
+                    : 'Scroll at Start. Swipe up to scroll down. Every 120 px of travel sends one wheel notch.'
+              : 'Hold the left mouse button to select text or drag an item.',
+          style: const TextStyle(color: AppColors.textMuted, fontSize: 11),
+        ),
+        const SizedBox(height: 10),
+        if (browser) ...[
+          BrowserTargetEditor(
+            key: ValueKey('swipe-target-${node.id}'),
+            target: node.target,
+            onChanged: (target) {
+              node.target = target;
+              provider.updateNode(node);
+            },
+          ),
+          const Text(
+            'Swipe within the selected element on the main page. Use a shorter distance for small targets.',
+            style: TextStyle(color: AppColors.textMuted, fontSize: 11),
+          ),
+        ] else
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              icon: const Icon(Icons.my_location, size: 16),
+              label: Text(
+                hasEndpoints
+                    ? 'Re-pick Swipe on Screen'
+                    : 'Pick Swipe on Screen',
+              ),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.primary,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              onPressed: () => _pickSwipeOnScreen(provider, node),
+            ),
+          ),
 
         // ── Picked coordinates summary ──
         if (hasEndpoints) ...[
@@ -3237,13 +3331,21 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         // ── Fallback: manual direction/distance (when no endpoints) ──
         if (!hasEndpoints) ...[
           const SizedBox(height: 10),
-          const Text(
-            'Or configure manually:',
+          Text(
+            browser ? 'Element-relative gesture' : 'Or configure manually:',
             style: TextStyle(color: AppColors.textMuted, fontSize: 11),
           ),
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
-            value: node.swipeDirection ?? 'down',
+            value:
+                {
+                  'up',
+                  'down',
+                  'left',
+                  'right',
+                }.contains(node.swipeDirection ?? 'down')
+                ? node.swipeDirection ?? 'down'
+                : null,
             dropdownColor: AppColors.surfaceElevated,
             style: const TextStyle(color: AppColors.textPrimary, fontSize: 13),
             decoration: InputDecoration(
@@ -3277,10 +3379,10 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           ),
           const SizedBox(height: 8),
           _configField(
-            'Distance (pixels)',
+            browser ? 'Distance (CSS pixels)' : 'Distance (pixels)',
             (node.swipeDistance ?? 300).toString(),
             (val) {
-              node.swipeDistance = int.tryParse(val) ?? 300;
+              node.swipeDistance = int.tryParse(val) ?? 0;
               provider.updateNode(node);
             },
             isNumber: true,
@@ -3289,12 +3391,15 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
 
         // ── Duration (always shown) ──
         const SizedBox(height: 8),
-        _configField('Duration (ms)', (node.swipeDuration ?? 350).toString(), (
-          val,
-        ) {
-          node.swipeDuration = int.tryParse(val) ?? 350;
-          provider.updateNode(node);
-        }, isNumber: true),
+        _configField(
+          'Duration (100–5000 ms)',
+          (node.swipeDuration ?? 350).toString(),
+          (val) {
+            node.swipeDuration = int.tryParse(val) ?? 0;
+            provider.updateNode(node);
+          },
+          isNumber: true,
+        ),
       ],
     );
   }

@@ -199,6 +199,8 @@ class FlowBuilderProvider extends ChangeNotifier {
       node.scrollAmount = 3;
       node.scrollDistance = 500;
       node.scrollDistanceSource = 'custom';
+    } else if (type == DesktopFlowNodeType.swipe) {
+      node.swipeMode = 'touch';
     } else if (type == DesktopFlowNodeType.repeat) {
       node.repeatCount = 3;
     } else if (type == DesktopFlowNodeType.visualTrigger) {

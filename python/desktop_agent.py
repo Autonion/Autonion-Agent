@@ -221,7 +221,7 @@ class DesktopAgent:
                 clicks = 2 if action_type == "double_click" else 1
                 button = "right" if action_type == "right_click" else payload.get("button") or "left"
                 self._click(payload, clicks=clicks, button=button)
-            elif action_type == "drag":
+            elif action_type in ("drag", "touch_swipe", "wheel_swipe"):
                 self._drag(payload)
             elif action_type == "type":
                 if self._has_start_target(payload):
@@ -1326,28 +1326,39 @@ class DesktopAgent:
                 pass
 
     def _drag(self, payload):
-        self._prepare_mouse_action_window(payload)
-        points = self._resolve_drag_path(payload)
-        duration = int(payload.get("durationMs") or 350) / 1000.0
-        duration = max(0.1, min(duration, 5.0))
-        button = payload.get("button") or "left"
-        sampled_points = self._sample_path(points, max_step_px=6)
-        step_duration = max(0.005, duration / max(1, len(sampled_points) - 1))
+        permit = payload.get("swipePermit")
+        def check():
+            if permit and not os.path.isdir(permit):
+                raise InterruptedError("Swipe stopped")
 
-        start_x, start_y = sampled_points[0]
-        pyautogui.moveTo(start_x, start_y, duration=0.12)
-        time.sleep(0.08)
-        try:
-            self._native_drag(sampled_points, button=button, step_duration=step_duration)
-        except Exception as native_exc:
-            eprint(f"Native drag failed, falling back to pyautogui: {native_exc}")
-            pyautogui.mouseDown(x=start_x, y=start_y, button=button)
-            try:
-                for x, y in sampled_points[1:]:
-                    pyautogui.moveTo(x, y, duration=step_duration)
-                time.sleep(0.04)
-            finally:
-                pyautogui.mouseUp(button=button)
+        check()
+        mode = payload.get("type", "drag")
+        duration = payload.get("durationMs")
+        duration = 350 if duration is None else int(duration)
+        if permit and not 100 <= duration <= 5000:
+            raise ValueError("Swipe duration must be 100–5000 ms")
+        duration = max(100, min(duration, 5000)) / 1000
+        if permit and payload.get("x") is None:
+            if any(payload.get(k) is not None for k in ("y", "endX", "endY")):
+                raise ValueError("Incomplete swipe coordinates")
+            width, height = pyautogui.size()
+            dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0),
+                      "right": (1, 0)}[payload["direction"]]
+            distance = int(payload["amount"])
+            if distance <= 0:
+                raise ValueError("Swipe distance must be positive")
+            x, y = width // 2, height // 2
+            payload = dict(payload, x=x, y=y, endX=x + dx * distance,
+                           endY=y + dy * distance)
+        points = self._resolve_drag_path(payload)
+        if all(p == points[0] for p in points):
+            raise ValueError("Swipe Start and End must be different")
+        # A screen-picked swipe must not bring a previously inspected app
+        # over the coordinates the user selected.
+        if not permit:
+            self._prepare_mouse_action_window(payload)
+        check()
+        self._native_drag(points, payload.get("button") or "left", duration, mode, check)
 
     @staticmethod
     def _scroll_position(pattern, horizontal):
@@ -2026,41 +2037,93 @@ class DesktopAgent:
 
         return [self._resolve_point(payload), self._resolve_point(payload, end=True)]
 
-    def _sample_path(self, points, max_step_px=6):
-        sampled = [points[0]]
-        for start, end in zip(points, points[1:]):
-            start_x, start_y = start
-            end_x, end_y = end
-            dx = end_x - start_x
-            dy = end_y - start_y
-            distance = max(abs(dx), abs(dy))
-            steps = max(1, int(distance / max_step_px))
-            for step in range(1, steps + 1):
-                t = step / steps
-                sampled.append((
-                    int(round(start_x + dx * t)),
-                    int(round(start_y + dy * t)),
-                ))
-        return sampled
-
-    def _native_drag(self, points, button="left", step_duration=0.02):
-        if sys.platform != "win32":
-            raise RuntimeError("native drag is only available on Windows")
-        if len(points) < 2:
-            raise ValueError("native drag requires at least two points")
-
-        down_flag, up_flag = self._native_button_flags(button)
-        start_x, start_y = points[0]
-        self._send_mouse_move(start_x, start_y)
-        time.sleep(0.06)
-        self._send_mouse_event(down_flag)
+    def _native_drag(self, points, button, duration, mode, check):
+        # Use absolute deadlines to avoid accumulating per-frame sleep overhead.
+        x0, y0 = points[0]
+        dx, dy = points[-1][0] - x0, points[-1][1] - y0
+        wheel = mode == "wheel_swipe"
+        touch = mode == "touch_swipe"
+        frames = max(2, len(points) - 1, round(duration * 100))
+        horizontal = abs(dx) > abs(dy)
+        delta = -dx if horizontal else dy
+        units = (1 if delta > 0 else -1) * max(1, round(abs(delta) / 120)) * 120
+        sent = 0
+        last = points[0]
+        if touch:
+            inject = self._touch_injector()
+            check()
+            inject(last, 0x10006)  # DOWN | INRANGE | INCONTACT
+        else:
+            down, up = self._native_button_flags(button)
+            self._send_mouse_move(x0, y0)
+            check()
+            if not wheel:
+                self._send_mouse_event(down)
+        completed = False
         try:
-            for x, y in points[1:]:
-                self._send_mouse_move(x, y)
-                time.sleep(step_duration)
-            time.sleep(0.04)
+            start = time.monotonic()
+            for i in range(1, frames + 1):
+                check()
+                remaining = start + duration * i / frames - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                check()
+                if wheel:
+                    target = round(units * i / frames)
+                    if target != sent:
+                        self._send_mouse_event(0x1000 if horizontal else 0x0800,
+                                               mouse_data=target - sent)
+                        sent = target
+                    continue
+                pos = (len(points) - 1) * i / frames
+                j = min(int(pos), len(points) - 2)
+                point = tuple(round(a + (b - a) * (pos - j))
+                              for a, b in zip(points[j], points[j + 1]))
+                if touch:
+                    inject(point, 0x20006)  # UPDATE
+                elif point != last:
+                    self._send_mouse_move(*point)
+                last = point
+            completed = True
         finally:
-            self._send_mouse_event(up_flag)
+            if touch:
+                inject(last, 0x40000 if completed else 0x48000)  # UP, optionally CANCELED
+            elif not wheel:
+                self._send_mouse_event(up)
+
+    def _touch_injector(self):
+        # POINTER_INFO followed by the touch-specific POINTER_TOUCH_INFO fields.
+        uint = wintypes.UINT
+        class Contact(ctypes.Structure):
+            _fields_ = [
+                ("kind", uint), ("id", uint), ("frame", uint), ("flags", uint),
+                ("device", wintypes.HANDLE), ("window", wintypes.HWND),
+                ("pixel", wintypes.POINT), ("metric", wintypes.POINT),
+                ("raw", wintypes.POINT), ("raw_metric", wintypes.POINT),
+                ("time", uint), ("history", uint), ("data", wintypes.INT),
+                ("keys", uint), ("counter", ctypes.c_uint64), ("button", uint),
+                ("padding", uint),  # POINTER_INFO is aligned to 8 bytes
+                ("touch_flags", uint), ("mask", uint), ("area", wintypes.RECT),
+                ("area_raw", wintypes.RECT), ("orientation", uint), ("pressure", uint)]
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        if not getattr(self, "_touch_ready", False):
+            if not user.InitializeTouchInjection(1, 3):
+                raise ctypes.WinError(ctypes.get_last_error(), 'InitializeTouchInjection failed')
+            self._touch_ready = True
+
+        def inject(point, flags):
+            x, y = point
+            contact = Contact(kind=2, id=0, flags=flags, pixel=wintypes.POINT(x, y),
+                              mask=7, area=wintypes.RECT(x-2, y-2, x+2, y+2),
+                              orientation=90, pressure=512)
+            for attempt in range(5):
+                if user.InjectTouchInput(1, ctypes.byref(contact)):
+                    return
+                error = ctypes.get_last_error()
+                if error != 21 or attempt == 4:  # ERROR_NOT_READY
+                    raise ctypes.WinError(error, f'InjectTouchInput failed at {flags:#x} ({ctypes.sizeof(contact)} bytes)')
+                time.sleep(.002)
+        return inject
 
     def _native_button_flags(self, button):
         normalized = str(button or "left").lower()
@@ -2706,8 +2769,8 @@ class DesktopAgent:
                 nonlocal result
                 if phase["value"] != "adjust":
                     return
-                if is_scroll and start_pt == end_pt:
-                    canvas.itemconfig(hint_text_id, text="Move Start and End apart to choose a scroll direction.")
+                if start_pt == end_pt:
+                    canvas.itemconfig(hint_text_id, text="Move Start and End apart to choose a direction.")
                     return
                 result = {
                     "cancelled": False,

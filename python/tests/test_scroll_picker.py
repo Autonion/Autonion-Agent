@@ -136,6 +136,22 @@ class ScrollPickerTests(unittest.TestCase):
             self.root_keys['<Escape>']()
         self.assertEqual(self.run_picker(scenario, initial), {'cancelled': True})
 
+    def test_swipe_rejects_stationary_press(self):
+        def scenario():
+            self.click(2000, 300)
+            self.click(2000, 300)
+            self.root_keys['<space>']()
+            self.root.quit.assert_not_called()
+            self.root_keys['<Escape>']()
+        self.assertEqual(self.run_picker(scenario, action='select_swipe_points'), {'cancelled': True})
+
+    def test_swipe_escape_after_placement(self):
+        def scenario():
+            self.click(2000, 300)
+            self.click(2100, 400)
+            self.root_keys['<Escape>']()
+        self.assertEqual(self.run_picker(scenario, action='select_swipe_points'), {'cancelled': True})
+
     def test_swipe_picker_retains_swipe_labels_and_endpoints(self):
         def scenario():
             self.assertTrue(any('SWIPE START' in text for text in self.visible_text()))

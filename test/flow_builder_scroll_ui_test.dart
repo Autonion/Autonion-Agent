@@ -8,17 +8,22 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
 class _BuilderState extends ChangeNotifier implements FlowBuilderProvider {
-  final node = DesktopFlowNode(
-    id: 'scroll-test',
-    nodeType: DesktopFlowNodeType.scroll,
-    label: 'Scroll',
-    scrollPath: const ScrollPath(
-      startX: 100,
-      startY: 100,
-      endX: 100,
-      endY: 900,
-    ),
-  );
+  _BuilderState({DesktopFlowNode? selected})
+    : node =
+          selected ??
+          DesktopFlowNode(
+            id: 'scroll-test',
+            nodeType: DesktopFlowNodeType.scroll,
+            label: 'Scroll',
+            scrollPath: const ScrollPath(
+              startX: 100,
+              startY: 100,
+              endX: 100,
+              endY: 900,
+            ),
+          );
+
+  final DesktopFlowNode node;
 
   @override
   late final currentFlow = DesktopFlow.empty(
@@ -88,6 +93,52 @@ Future<void> _showBuilder(WidgetTester tester, _BuilderState provider) async {
 }
 
 void main() {
+  testWidgets('Swipe gesture selector keeps the picked path', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 1100));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final state = _BuilderState(
+      selected: DesktopFlowNode(
+        nodeType: DesktopFlowNodeType.swipe,
+        label: 'Swipe',
+        swipeMode: 'touch',
+        swipeStartX: 10,
+        swipeStartY: 20,
+        swipeEndX: 150,
+        swipeEndY: 20,
+      ),
+    );
+    await _showBuilder(tester, state);
+    for (final pair in [
+      ('Touch swipe', 'Trackpad-style scroll', 'wheel'),
+      ('Trackpad-style scroll', 'Mouse drag', 'drag'),
+      ('Mouse drag', 'Touch swipe', 'touch'),
+    ]) {
+      await tester.tap(find.text(pair.$1).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(pair.$2).last);
+      await tester.pumpAndSettle();
+      expect(state.node.swipeMode, pair.$3);
+      expect(state.node.swipeEndX, 150);
+    }
+    for (final pair in [
+      ('Auto', 'Browser Extension', 'browser'),
+      ('Browser Extension', 'Desktop Native', 'native'),
+      ('Desktop Native', 'Auto', 'auto'),
+    ]) {
+      await tester.tap(find.text(pair.$1).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(pair.$2).last);
+      await tester.pumpAndSettle();
+      expect(state.node.swipeExecution, pair.$3);
+      expect(
+        find.text('Pick browser DOM element'),
+        pair.$3 == 'browser' ? findsOneWidget : findsNothing,
+      );
+      expect(state.node.swipeEndX, 150);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'portable and recorded-app scope can be switched without losing points',
     (tester) async {

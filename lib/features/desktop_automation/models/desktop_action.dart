@@ -1,5 +1,7 @@
 /// Represents an intended action returned by the LLM.
 class DesktopAction {
+  // Runtime-only cancellation token. Never load this from saved actions.
+  final String? swipePermit;
   final String type; // click, type, scroll, hotkey, drag, wait, done
   final int? targetIndex; // The numeric index matching the UIElement ID
   final String? targetStableId; // Stable UIA-derived ID when available
@@ -29,6 +31,7 @@ class DesktopAction {
 
   const DesktopAction({
     required this.type,
+    this.swipePermit,
     this.targetIndex,
     this.targetStableId,
     this.endTargetIndex,

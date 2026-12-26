@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:io';
+import 'package:uuid/uuid.dart';
 import '../../browser_automation/services/flow_browser_service.dart';
 
 import 'package:flutter/foundation.dart';
@@ -505,9 +507,35 @@ class FlowExecutionService extends ChangeNotifier {
   }
 
   /// Stop the currently running flow.
+  Directory? _swipePermit;
+  ({String id, UITargetSelector target})? _browserSwipe;
+
+  Future<void> _cancelBrowserSwipe(String id, UITargetSelector target) async {
+    try {
+      await _browser!.request('cancelSwipe', target.browser!, {'id': id});
+    } catch (error) {
+      _log.warn('FlowExec', 'Browser swipe cancellation failed: $error');
+    }
+  }
+
+  void _revokeSwipe() {
+    final permit = _swipePermit;
+    if (permit == null) return;
+    try {
+      if (permit.existsSync()) permit.deleteSync();
+      _swipePermit = null;
+    } on FileSystemException catch (error) {
+      _log.error('FlowExec', 'Cannot revoke swipe permit: $error');
+    }
+  }
+
   void stopFlow() {
     if (_isRunning) {
       _stopRequested = true;
+      _revokeSwipe();
+      final active = _browserSwipe;
+      if (active != null)
+        unawaited(_cancelBrowserSwipe(active.id, active.target));
       if (_nativeScrollActive && _nativeScrollStop == null) {
         // The bridge worker consumes commands sequentially. A queued cancel
         // command cannot interrupt its input loop; terminate the worker so no
@@ -1446,55 +1474,112 @@ class FlowExecutionService extends ChangeNotifier {
 
   Future<void> _executeSwipe(DesktopFlowNode node) async {
     final duration = node.swipeDuration ?? 350;
-    // Default start: screen center (960, 540 for 1920x1080)
-    final startX = node.swipeStartX?.toDouble() ?? 960;
-    final startY = node.swipeStartY?.toDouble() ?? 540;
-
-    double endX;
-    double endY;
-
-    // Prefer explicit endpoints (from the screen picker) over direction+distance.
-    if (node.swipeEndX != null && node.swipeEndY != null) {
-      endX = node.swipeEndX!.toDouble();
-      endY = node.swipeEndY!.toDouble();
-    } else {
-      final dir = node.swipeDirection ?? 'down';
-      final dist = (node.swipeDistance ?? 300).toDouble();
-      endX = startX;
-      endY = startY;
-      switch (dir) {
-        case 'up':
-          endY = startY - dist;
-          break;
-        case 'down':
-          endY = startY + dist;
-          break;
-        case 'left':
-          endX = startX - dist;
-          break;
-        case 'right':
-          endX = startX + dist;
-          break;
+    if (duration < 100 || duration > 5000) {
+      throw FlowExecutionException('Swipe duration must be 100–5000 ms.');
+    }
+    if (!{'drag', 'touch', 'wheel'}.contains(node.swipeMode)) {
+      throw FlowExecutionException('Invalid swipe mode.');
+    }
+    if (!{'auto', 'native', 'browser'}.contains(node.swipeExecution)) {
+      throw FlowExecutionException('Invalid Swipe execution mode.');
+    }
+    final browser = node.usesBrowserSwipe;
+    final x = browser ? null : node.swipeStartX,
+        y = browser ? null : node.swipeStartY;
+    var endX = browser ? null : node.swipeEndX,
+        endY = browser ? null : node.swipeEndY;
+    if ((x == null) != (y == null) ||
+        (endX == null) != (endY == null) ||
+        (endX != null && x == null)) {
+      throw FlowExecutionException('Pick complete Start and End points.');
+    }
+    final direction = node.swipeDirection ?? 'down';
+    final distance = node.swipeDistance ?? 300;
+    final manual = endX == null;
+    if (manual) {
+      if (distance <= 0 ||
+          !{'left', 'right', 'up', 'down'}.contains(direction)) {
+        throw FlowExecutionException(
+          'Choose a direction and a positive swipe distance.',
+        );
+      }
+      if (x != null && y != null) {
+        endX =
+            x +
+            (direction == 'left'
+                ? -distance
+                : direction == 'right'
+                ? distance
+                : 0);
+        endY =
+            y +
+            (direction == 'up'
+                ? -distance
+                : direction == 'down'
+                ? distance
+                : 0);
       }
     }
-
-    _log.info(
-      'FlowExec',
-      'Swipe: (${startX.toInt()}, ${startY.toInt()}) -> '
-          '(${endX.toInt()}, ${endY.toInt()}) ${duration}ms',
-    );
-
-    await _input.execute(
-      DesktopAction(
-        type: 'drag',
-        x: startX,
-        y: startY,
-        endX: endX,
-        endY: endY,
-        durationMs: duration,
-        coordinateSpace: 'screen',
-      ),
-    );
+    if (x != null && x == endX && y == endY) {
+      throw FlowExecutionException('Swipe Start and End must be different.');
+    }
+    if (_stopRequested) throw FlowExecutionException('Stopped by user');
+    if (browser) {
+      final target = node.target;
+      if (target == null ||
+          target.mode != UITargetMode.browserDom ||
+          target.browser?['selector']?.toString().trim().isNotEmpty != true) {
+        throw FlowExecutionException('Pick a browser element for Swipe.');
+      }
+      final id = const Uuid().v4();
+      _browserSwipe = (id: id, target: target);
+      try {
+        final response = await _browserRequest('swipe', target, {
+          'id': id,
+          'mode': node.swipeMode,
+          'direction': direction,
+          'distancePx': distance,
+          'durationMs': duration,
+        });
+        if (_stopRequested) throw FlowExecutionException('Stopped by user');
+        if (response['status'] != 'dispatched' || response['id'] != id) {
+          throw FlowExecutionException(
+            'Browser did not acknowledge Swipe. Reload Autonion Extension.',
+          );
+        }
+        _lastActionDetail = 'Browser Extension · ${node.swipeMode} $direction';
+      } finally {
+        _browserSwipe = null;
+      }
+      return;
+    }
+    // The worker reads stdin serially. Revocation must be observable mid-gesture,
+    // without killing the worker while a mouse button or contact is held.
+    final permit = Directory.systemTemp.createTempSync('autonion_swipe_');
+    _swipePermit = permit;
+    try {
+      await _input.execute(
+        DesktopAction(
+          type: switch (node.swipeMode) {
+            'touch' => 'touch_swipe',
+            'wheel' => 'wheel_swipe',
+            _ => 'drag',
+          },
+          x: x?.toDouble(),
+          y: y?.toDouble(),
+          endX: endX?.toDouble(),
+          endY: endY?.toDouble(),
+          direction: x == null ? direction : null,
+          amount: x == null ? distance : null,
+          durationMs: duration,
+          coordinateSpace: 'screen',
+          swipePermit: permit.path,
+        ),
+      );
+      if (_stopRequested) throw FlowExecutionException('Stopped by user');
+    } finally {
+      _revokeSwipe();
+    }
   }
 
   /// For conditional nodes, evaluate the configured condition and return

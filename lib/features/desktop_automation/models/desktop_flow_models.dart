@@ -913,6 +913,11 @@ class DesktopFlowNode {
   }
 
   /// For swipe: direction, distance (px), duration (ms), and optional start/end.
+  String swipeExecution;
+  bool get usesBrowserSwipe =>
+      swipeExecution == 'browser' ||
+      (swipeExecution == 'auto' && target?.mode == UITargetMode.browserDom);
+  String swipeMode;
   String? swipeDirection;
   int? swipeDistance;
   int? swipeDuration;
@@ -991,6 +996,8 @@ class DesktopFlowNode {
     this.scrollDistance,
     this.scrollDistanceSource = 'arrow',
     this.scrollTargetScope = 'screen',
+    this.swipeExecution = 'auto',
+    this.swipeMode = 'drag',
     this.swipeDirection,
     this.swipeDistance,
     this.swipeDuration,
@@ -1056,6 +1063,8 @@ class DesktopFlowNode {
       scrollPath: json['scrollPath'] != null
           ? ScrollPath.fromJson(json['scrollPath'] as Map<String, dynamic>)
           : null,
+      swipeExecution: json['swipeExecution'] as String? ?? 'auto',
+      swipeMode: json['swipeMode'] as String? ?? 'drag',
       swipeDirection: json['swipeDirection'] as String?,
       swipeDistance: json['swipeDistance'] as int?,
       swipeDuration: json['swipeDuration'] as int?,
@@ -1116,6 +1125,8 @@ class DesktopFlowNode {
     if (nodeType == DesktopFlowNodeType.scroll)
       'scrollDistanceSource': scrollDistanceSource,
     'scrollTargetScope': scrollTargetScope,
+    if (nodeType == DesktopFlowNodeType.swipe) 'swipeExecution': swipeExecution,
+    if (nodeType == DesktopFlowNodeType.swipe) 'swipeMode': swipeMode,
     if (swipeDirection != null) 'swipeDirection': swipeDirection,
     if (swipeDistance != null) 'swipeDistance': swipeDistance,
     if (swipeDuration != null) 'swipeDuration': swipeDuration,
@@ -1199,6 +1210,8 @@ class DesktopFlowNode {
         }
         return '${scrollDirection ?? "down"} ×${scrollAmount ?? 3}';
       case DesktopFlowNodeType.swipe:
+        if (usesBrowserSwipe)
+          return 'Browser · ${swipeDirection ?? "down"} ${swipeDistance ?? 300}px';
         if (swipeEndX != null && swipeEndY != null) {
           return '(${swipeStartX ?? 0},${swipeStartY ?? 0}) \u2192 ($swipeEndX,$swipeEndY)';
         }
@@ -1248,6 +1261,8 @@ class DesktopFlowNode {
     double? scrollDistance,
     String? scrollDistanceSource,
     String? scrollTargetScope,
+    String? swipeExecution,
+    String? swipeMode,
     String? swipeDirection,
     int? swipeDistance,
     int? swipeDuration,
@@ -1296,6 +1311,8 @@ class DesktopFlowNode {
       scrollDistance: scrollDistance ?? this.scrollDistance,
       scrollDistanceSource: scrollDistanceSource ?? this.scrollDistanceSource,
       scrollTargetScope: scrollTargetScope ?? this.scrollTargetScope,
+      swipeExecution: swipeExecution ?? this.swipeExecution,
+      swipeMode: swipeMode ?? this.swipeMode,
       swipeDirection: swipeDirection ?? this.swipeDirection,
       swipeDistance: swipeDistance ?? this.swipeDistance,
       swipeDuration: swipeDuration ?? this.swipeDuration,
