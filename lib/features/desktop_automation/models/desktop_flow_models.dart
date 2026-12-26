@@ -309,7 +309,8 @@ class UITargetSelector {
   bool get isDesktopSelector => switch (mode) {
     UITargetMode.uiaAttribute => hasAnyAttribute,
     UITargetMode.stableId => stableId?.trim().isNotEmpty == true,
-    UITargetMode.coordinate => x?.isFinite == true && y?.isFinite == true,
+    UITargetMode.coordinate =>
+      x?.isFinite == true && y?.isFinite == true && hasValidDimensions,
     UITargetMode.browserDom => false,
   };
 
@@ -320,7 +321,23 @@ class UITargetSelector {
           : Map<String, dynamic>.from(json['browser'] as Map),
       mode: UITargetMode.values.firstWhere(
         (m) => m.name == json['mode'],
-        orElse: () => UITargetMode.coordinate,
+        orElse: () {
+          if (!json.containsKey('mode') &&
+              json['x'] is num &&
+              json['y'] is num &&
+              ![
+                'browser',
+                'stableId',
+                'name',
+                'automationId',
+                'className',
+                'role',
+                'controlType',
+              ].any((k) => json[k] != null)) {
+            return UITargetMode.coordinate;
+          }
+          throw FormatException('Unsupported target mode "${json['mode']}".');
+        },
       ),
       x: _asDouble(json['x']),
       y: _asDouble(json['y']),
@@ -366,7 +383,8 @@ class UITargetSelector {
       case UITargetMode.browserDom:
         return '${browser?['title'] ?? 'Browser'}: ${browser?['selector'] ?? '(pick element)'}';
       case UITargetMode.coordinate:
-        if ((width ?? 0) > 0 && (height ?? 0) > 0) {
+        if (!hasValidDimensions) return 'Invalid area size';
+        if (hasRegion) {
           return 'Area (${x?.toInt()}, ${y?.toInt()}) ${width!.toInt()}x${height!.toInt()}';
         }
         return 'Point (${x?.toInt()}, ${y?.toInt()})';
@@ -393,7 +411,14 @@ class UITargetSelector {
     return null;
   }
 
-  bool get hasRegion => (width ?? 0) > 0 && (height ?? 0) > 0;
+  bool get hasRegion =>
+      width?.isFinite == true &&
+      height?.isFinite == true &&
+      width! > 0 &&
+      height! > 0;
+
+  bool get hasValidDimensions =>
+      hasRegion || ((width ?? 0) == 0 && (height ?? 0) == 0);
 
   /// Whether at least one UIA attribute is set for matching.
   bool get hasAnyAttribute => [
@@ -407,8 +432,8 @@ class UITargetSelector {
   /// Whether disambiguation hint position data is available.
   bool get hasHint => hintX != null && hintY != null;
 
-  double? get centerX => x == null ? null : x! + ((width ?? 0) / 2);
-  double? get centerY => y == null ? null : y! + ((height ?? 0) / 2);
+  double? get centerX => x == null ? null : x! + (hasRegion ? width! / 2 : 0);
+  double? get centerY => y == null ? null : y! + (hasRegion ? height! / 2 : 0);
 }
 
 // -------------------------------------------------------------------
@@ -625,11 +650,23 @@ class DataIteratorConfig {
       groupSize: json['groupSize'] as int? ?? 1,
       direction: IterationDirection.values.firstWhere(
         (d) => d.name == json['direction'],
-        orElse: () => IterationDirection.vertical,
+        orElse: () {
+          if (!json.containsKey('direction')) {
+            return IterationDirection.vertical;
+          }
+          throw FormatException(
+            'Unsupported iterator direction "${json['direction']}".',
+          );
+        },
       ),
       itemMode: DataIteratorItemMode.values.firstWhere(
         (m) => m.name == json['itemMode'],
-        orElse: () => DataIteratorItemMode.auto,
+        orElse: () {
+          if (!json.containsKey('itemMode')) return DataIteratorItemMode.auto;
+          throw FormatException(
+            'Unsupported iterator item mode "${json['itemMode']}".',
+          );
+        },
       ),
       contextVariableName:
           json['contextVariableName'] as String? ?? 'current_item',
@@ -888,6 +925,9 @@ class DesktopFlowNode {
   /// how to locate the target element.
   UITargetSelector? target;
 
+  /// Native button for single and double clicks. Right Click is explicit.
+  String clickButton;
+
   /// For typeText: the text to type.
   String? text;
 
@@ -1016,6 +1056,7 @@ class DesktopFlowNode {
     this.y = 0,
     this.onFailureEdgeId,
     this.target,
+    this.clickButton = 'left',
     this.text,
     this.autoDetectInput = true,
     this.replaceText = true,
@@ -1090,6 +1131,16 @@ class DesktopFlowNode {
     }).toList();
   }
 
+  static const postActionOptions = {
+    'none': 'None',
+    'enter': 'Press Enter',
+    'tab': 'Press Tab',
+    'escape': 'Press Escape',
+  };
+
+  String get effectivePostAction =>
+      postAction?.trim().isNotEmpty == true ? postAction! : 'none';
+
   static const conditionOptions = {
     'element_exists': 'Target exists',
     'element_missing': 'Target missing',
@@ -1115,7 +1166,59 @@ class DesktopFlowNode {
   /// Keep drafts editable even when an older or newer file contains a setting
   /// the current runner cannot interpret.
   String? get configurationError {
+    for (final selector in [target, containerTarget]) {
+      if (selector != null &&
+          selector.mode == UITargetMode.coordinate &&
+          !selector.hasValidDimensions) {
+        return 'Enter a positive width and height, or use zero for both to select a point.';
+      }
+    }
     switch (nodeType) {
+      case DesktopFlowNodeType.click:
+      case DesktopFlowNodeType.doubleClick:
+        if (!const {'left', 'middle', 'right'}.contains(clickButton)) {
+          return 'Unsupported click button "$clickButton".';
+        }
+        if (target?.mode == UITargetMode.browserDom && clickButton != 'left') {
+          return 'Browser clicks require the left button. Use Right Click for context menus.';
+        }
+      case DesktopFlowNodeType.visualTrigger:
+        final threshold = matchThreshold ?? 0.8;
+        if (!threshold.isFinite || threshold < 0.5 || threshold > 1) {
+          return 'Choose a visual match threshold from 50% to 100%.';
+        }
+        if (!const {
+          'click',
+          'right_click',
+          'double_click',
+          'wait',
+          'assert_exists',
+        }.contains(visualAction ?? 'click')) {
+          return 'Unsupported visual action "$visualAction".';
+        }
+        final region = [
+          searchRegionX,
+          searchRegionY,
+          searchRegionWidth,
+          searchRegionHeight,
+        ];
+        if (region.any((v) => v != null) &&
+            (region.contains(null) ||
+                searchRegionWidth! <= 0 ||
+                searchRegionHeight! <= 0)) {
+          return 'Choose a complete visual search region with a positive width and height.';
+        }
+      case DesktopFlowNodeType.typeText:
+        if (target?.mode == UITargetMode.uiaAttribute &&
+            !target!.hasAnyAttribute) {
+          return 'No target attributes configured. Choose an editable field.';
+        }
+        if (text == null || text!.isEmpty) {
+          return 'Enter text before running Type Text. Use a Keyboard node to send a key alone.';
+        }
+        if (!postActionOptions.containsKey(effectivePostAction)) {
+          return 'Unsupported post action "$postAction".';
+        }
       case DesktopFlowNodeType.conditional:
         final op = effectiveCondition;
         if (!conditionOptions.containsKey(op)) {
@@ -1127,6 +1230,9 @@ class DesktopFlowNode {
       case DesktopFlowNodeType.uiDetect:
         if (!detectOptions.containsKey(detectAction ?? 'click_first')) {
           return 'Unsupported UI Detect action "$detectAction".';
+        }
+        if (target?.isDesktopSelector != true) {
+          return 'UI Detect requires a desktop target with coordinates, attributes or a stable ID.';
         }
       case DesktopFlowNodeType.delay:
         if ((delayMs ?? 1000) < 0) {
@@ -1154,6 +1260,7 @@ class DesktopFlowNode {
       target: json['target'] != null
           ? UITargetSelector.fromJson(json['target'] as Map<String, dynamic>)
           : null,
+      clickButton: json['clickButton'] as String? ?? 'left',
       text: json['text'] as String?,
       autoDetectInput: json['autoDetectInput'] as bool? ?? true,
       replaceText: json['replaceText'] as bool? ?? true,
@@ -1196,7 +1303,7 @@ class DesktopFlowNode {
       conditionAttribute: json['conditionAttribute'] as String?,
       conditionValue: json['conditionValue'] as String?,
       templateImagePath: json['templateImagePath'] as String?,
-      matchThreshold: _asDouble(json['matchThreshold']),
+      matchThreshold: (json['matchThreshold'] as num?)?.toDouble(),
       searchRegionX: json['searchRegionX'] as int?,
       searchRegionY: json['searchRegionY'] as int?,
       searchRegionWidth: json['searchRegionWidth'] as int?,
@@ -1228,10 +1335,11 @@ class DesktopFlowNode {
     'y': y,
     if (onFailureEdgeId != null) 'onFailureEdgeId': onFailureEdgeId,
     if (target != null) 'target': target!.toJson(),
+    if (clickButton != 'left') 'clickButton': clickButton,
     if (text != null) 'text': text,
     if (!autoDetectInput) 'autoDetectInput': autoDetectInput,
     if (!replaceText) 'replaceText': false,
-    if (postAction != null && postAction != 'none') 'postAction': postAction,
+    if (effectivePostAction != 'none') 'postAction': effectivePostAction,
     if (keyboardConfig != null) 'keyboardConfig': keyboardConfig!.toJson(),
     if (appName != null) 'appName': appName,
     if (appPath != null) 'appPath': appPath,
@@ -1286,14 +1394,18 @@ class DesktopFlowNode {
       case DesktopFlowNodeType.click:
       case DesktopFlowNodeType.doubleClick:
       case DesktopFlowNodeType.rightClick:
-        return target?.summary ?? 'No target';
+        final prefix =
+            nodeType != DesktopFlowNodeType.rightClick && clickButton != 'left'
+            ? '$clickButton · '
+            : '';
+        return '$prefix${target?.summary ?? "No target"}';
       case DesktopFlowNodeType.typeText:
         if (text == null || text!.isEmpty) return 'No text set';
         final prefix = autoDetectInput ? 'Auto: ' : '';
         final value = text!.length > 24
             ? '${text!.substring(0, 24)}...'
             : text!;
-        final suffix = (postAction != null && postAction != 'none')
+        final suffix = effectivePostAction != 'none'
             ? ' ⏎${postAction!.substring(0, 1).toUpperCase()}${postAction!.substring(1)}'
             : '';
         return '$prefix$value$suffix';
@@ -1350,6 +1462,7 @@ class DesktopFlowNode {
         if (templateImagePath == null || templateImagePath!.isEmpty) {
           return 'No template set';
         }
+        if (configurationError != null) return configurationError!;
         return '${visualAction ?? "click"} @ ${((matchThreshold ?? 0.8) * 100).toInt()}%';
       case DesktopFlowNodeType.uiDetect:
         final action = detectAction ?? 'click_first';
@@ -1373,6 +1486,7 @@ class DesktopFlowNode {
     double? y,
     String? onFailureEdgeId,
     UITargetSelector? target,
+    String? clickButton,
     String? text,
     bool? autoDetectInput,
     bool? replaceText,
@@ -1427,6 +1541,7 @@ class DesktopFlowNode {
       y: y ?? this.y,
       onFailureEdgeId: onFailureEdgeId ?? this.onFailureEdgeId,
       target: target ?? this.target,
+      clickButton: clickButton ?? this.clickButton,
       text: text ?? this.text,
       autoDetectInput: autoDetectInput ?? this.autoDetectInput,
       replaceText: replaceText ?? this.replaceText,
@@ -1713,6 +1828,80 @@ class DesktopFlow {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Resolve aliases on an editor copy or execution snapshot. Keep invalid
+  /// graphs intact for repair and never choose a wire by accident.
+  String? normalizePorts() {
+    final labels = <DesktopFlowEdge, String>{};
+    for (final node in nodes) {
+      final type = node.nodeType;
+      final outgoing = outgoingEdges(node.id);
+      final conditional = type == DesktopFlowNodeType.conditional;
+      final loop =
+          type == DesktopFlowNodeType.repeat ||
+          type == DesktopFlowNodeType.dataIterator;
+      final primary = conditional
+          ? 'true'
+          : loop
+          ? 'body'
+          : 'success';
+      final failure = conditional ? 'false' : 'failure';
+      final used = <String>{};
+      final legacy = <DesktopFlowEdge>[];
+      final failureId = node.onFailureEdgeId;
+      if (failureId != null && !outgoing.any((e) => e.id == failureId)) {
+        return 'Invalid failure connection for ${node.label}.';
+      }
+      for (final edge in outgoing) {
+        final label = (edge.label ?? '').toLowerCase();
+        if (type == DesktopFlowNodeType.done) {
+          return 'Done cannot have an outgoing connection.';
+        }
+        if (label.isEmpty && edge.id != failureId) {
+          legacy.add(edge);
+          continue;
+        }
+        final port = edge.id == failureId
+            ? failure
+            : switch (label) {
+                'success' || 'true' => primary,
+                'failure' || 'false' => failure,
+                'body' || 'done' when loop => label,
+                _ => null,
+              };
+        if (port == null ||
+            (port == failure && type == DesktopFlowNodeType.start)) {
+          return 'Unsupported output "$label" on ${node.label}.';
+        }
+        if (!used.add(port)) {
+          return 'Multiple connections on ${node.label} output "$port".';
+        }
+        labels[edge] = port;
+      }
+
+      // Legacy conditional files fill unused True and False slots in order.
+      // Older Repeat graphs used two unlabeled edges for Body and Done.
+      final slots = [
+        if (!used.contains(primary)) primary,
+        if (conditional && !used.contains(failure)) failure,
+        if (type == DesktopFlowNodeType.repeat &&
+            !used.contains(primary) &&
+            !used.contains('done'))
+          'done',
+      ];
+      if (legacy.length > slots.length) {
+        return 'Ambiguous connections on ${node.label}.';
+      }
+      for (var i = 0; i < legacy.length; i++) {
+        labels[legacy[i]] = slots[i];
+      }
+    }
+    labels.forEach((edge, label) => edge.label = label);
+    for (final node in nodes) {
+      node.onFailureEdgeId = null;
+    }
+    return null;
   }
 
   /// Get all outgoing edges from a given node.

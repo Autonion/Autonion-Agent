@@ -274,6 +274,391 @@ void main() {
   }
 
   test(
+    'Rapid saves and deletes remain valid while trigger refreshes read files',
+    () async {
+      final triggerService = service();
+      addTearDown(triggerService.dispose);
+      await triggerService.start();
+      final flows = List.generate(8, (_) => graph([keyNode('a')], []));
+      for (final f in flows) {
+        await storage.saveFlow(f);
+      }
+      for (final f in flows) {
+        await Future.wait([storage.listFlows(), storage.saveFlow(f)]);
+        expect(await storage.deleteFlow(f.id), true);
+      }
+      expect(await storage.listFlows(), isEmpty);
+      expect(input.actions, isEmpty);
+    },
+  );
+
+  test(
+    'History replays the original mouse button after export and import',
+    () async {
+      for (final button in ['left', 'right', 'middle']) {
+        for (final type in ['click', 'double_click']) {
+          final f = await storage.createFlowFromActionHistory('Button', [
+            {
+              'action': {'type': type, 'button': button, 'x': 20, 'y': 30},
+            },
+          ]);
+          final restored = (await importFixture(f!.toJson()))!;
+          for (final n in restored.nodes) {
+            n.settleDelayMs = 0;
+          }
+          final r = await engine.executeFlow(restored);
+          expect(r.success, true, reason: r.errorMessage);
+          expect(input.actions.length, type == 'double_click' ? 2 : 1);
+          expect(input.actions.map((a) => a.button), everyElement(button));
+          expect(input.actions.map((a) => a.x), everyElement(20));
+          input.actions.clear();
+        }
+      }
+      expect(
+        await storage.createFlowFromActionHistory('unknown', [
+          {
+            'action': {'type': 'click', 'button': 'unknown', 'x': 1, 'y': 2},
+          },
+        ]),
+        isNull,
+      );
+    },
+  );
+
+  test(
+    'Wait history matches the driver and never adds settling time',
+    () async {
+      for (final entry in <int?, int>{
+        null: 1000,
+        0: 0,
+        100: 100,
+        250: 250,
+        500: 500,
+        25000: 10000,
+      }.entries) {
+        final f = await storage.createFlowFromActionHistory('Delay', [
+          {
+            'action': {
+              'type': 'wait',
+              if (entry.key != null) 'durationMs': entry.key,
+            },
+          },
+        ]);
+        final read = await storage.loadFlow(f!.id);
+        expect(read!.nodes[1].delayMs, entry.value);
+        expect(read.nodes[1].settleDelayMs, 0);
+      }
+    },
+  );
+
+  test('Visual thresholds and incomplete regions fail before input', () async {
+    final n = node(DesktopFlowNodeType.visualTrigger, 'image');
+    final f = graph([keyNode('a'), n], [edge('a', 'image')]);
+    for (final threshold in [-1.0, 0.49, 1.01]) {
+      n.matchThreshold = threshold;
+      expect(await importFixture(f.toJson()), isNull);
+      expect((await engine.executeFlow(f)).errorMessage, contains('threshold'));
+    }
+    for (final threshold in [0.5, 0.8, 1.0]) {
+      n.matchThreshold = threshold;
+      expect(await importFixture(f.toJson()), isNotNull);
+    }
+    n.searchRegionWidth = 10;
+    expect(
+      (await engine.executeFlow(f)).errorMessage,
+      contains('search region'),
+    );
+    expect(input.actions, isEmpty);
+  });
+
+  test(
+    'A missing branch fails even when the other output would be taken',
+    () async {
+      for (final result in [true, false]) {
+        for (final label in ['true', 'false']) {
+          final f = graph(
+            [keyNode('a'), condition(result), keyNode('b')],
+            [edge('a', 'if'), edge('if', 'b', label)],
+          );
+          expect(
+            (await engine.executeFlow(f)).errorMessage,
+            contains('branch'),
+          );
+        }
+      }
+      expect(input.actions, isEmpty);
+      expect(screen.observations, 0);
+    },
+  );
+
+  test(
+    'Empty Type Text never focuses, selects, presses Enter or sends earlier keys',
+    () async {
+      for (final text in [null, '']) {
+        final t = node(DesktopFlowNodeType.typeText, 'write')
+          ..text = text
+          ..postAction = 'enter'
+          ..autoDetectInput = false;
+        final f = graph([keyNode('a'), t], [edge('a', 'write')]);
+        expect(await importFixture(f.toJson()), isNull);
+        expect((await engine.executeFlow(f)).success, false);
+      }
+      expect(input.actions, isEmpty);
+      expect(screen.observations, 0);
+    },
+  );
+
+  test('Invalid regions cannot shift a point or send earlier input', () async {
+    for (final size in [(100.0, 0.0), (0.0, 20.0), (-40.0, 20.0)]) {
+      final target = UITargetSelector.region(100, 200, size.$1, size.$2);
+      final flow = graph(
+        [keyNode('a'), node(DesktopFlowNodeType.click, 'b')..target = target],
+        [edge('a', 'b')],
+      );
+      expect(target.isDesktopSelector, false);
+      expect(target.summary, contains('Invalid'));
+      expect((await engine.executeFlow(flow)).errorMessage, contains('width'));
+      expect(await importFixture(flow.toJson()), isNull);
+    }
+    expect(input.actions, isEmpty);
+    for (final width in [0.0, 100.0]) {
+      final target = UITargetSelector.region(-100, 200, width, width);
+      final flow = graph([
+        node(DesktopFlowNodeType.click, 'b')..target = target,
+      ], []);
+      expect((await engine.executeFlow(flow)).success, true);
+      expect(input.actions.last.x, -100 + width / 2);
+      expect(input.actions.last.y, 200 + width / 2);
+    }
+  });
+
+  test('Explicit invalid modes are not legacy defaults', () async {
+    final data = graph([node(DesktopFlowNodeType.click, 'b')], []).toJson();
+    final select = <String, dynamic>{'x': 12, 'y': 14};
+    data['nodes'][1]['target'] = select;
+    for (final invalid in ['unknown', null, '', false]) {
+      select['mode'] = invalid;
+      expect(await importFixture(data), isNull);
+      for (final field in ['direction', 'itemMode']) {
+        expect(
+          () => DataIteratorConfig.fromJson({field: invalid}),
+          throwsFormatException,
+        );
+      }
+    }
+    select.remove('mode');
+    expect(
+      (await importFixture(data))!.nodes.last.target!.mode,
+      UITargetMode.coordinate,
+    );
+    select['stableId'] = 'x';
+    expect(await importFixture(data), isNull);
+    final defaults = DataIteratorConfig.fromJson({});
+    expect(defaults.direction, IterationDirection.vertical);
+    expect(defaults.itemMode, DataIteratorItemMode.auto);
+    for (final mode in DataIteratorItemMode.values) {
+      expect(
+        DataIteratorConfig.fromJson({'itemMode': mode.name}).itemMode,
+        mode,
+      );
+    }
+  });
+
+  test(
+    'Post action rejects unsupported keys and normalizes blanks on import',
+    () async {
+      final t = node(DesktopFlowNodeType.typeText, 't', text: 'hello')
+        ..autoDetectInput = false
+        ..postAction = 'delete';
+      final f = graph([t], []);
+      expect(await importFixture(f.toJson()), isNull);
+      expect(
+        (await engine.executeFlow(f)).errorMessage,
+        contains('post action'),
+      );
+      expect(input.actions, isEmpty);
+      for (final action in ['', '  ', 'none', 'enter', 'tab', 'escape']) {
+        final data = f.toJson();
+        data['nodes'][1]['postAction'] = action;
+        final imported = (await importFixture(data))!;
+        expect(imported.nodes.last.configSummary, contains('hello'));
+        expect((await engine.executeFlow(imported)).success, true);
+        if (action.trim().isEmpty || action == 'none') {
+          expect(input.actions.single.type, 'type');
+        } else {
+          expect(input.actions.last.keys, [action]);
+        }
+        input.actions.clear();
+      }
+    },
+  );
+
+  test(
+    'Ambiguous or unknown wires fail even with shared destinations',
+    () async {
+      for (final label in ['true', 'success', 'typo', 'false']) {
+        final f = graph(
+          [condition(true), keyNode('a'), keyNode('b')],
+          [
+            edge('if', 'a', 'true'),
+            edge('if', 'b', 'false'),
+            edge('if', 'b', label),
+          ],
+        );
+        expect((await engine.executeFlow(f)).success, false);
+        await storage.saveFlow(f);
+        await provider.openFlow(f.id);
+        await provider.runFlow();
+        expect(provider.lastResult!.success, false);
+      }
+      final shared = graph(
+        [keyNode('a'), keyNode('b'), keyNode('c')],
+        [
+          edge('a', 'c', 'success'),
+          edge('a', 'b', 'true'),
+          edge('a', 'b', 'failure'),
+        ],
+      );
+      expect((await engine.executeFlow(shared)).success, false);
+      expect(input.actions, isEmpty);
+      final legacy = graph(
+        [repeat('r', 2), keyNode('a'), keyNode('b')],
+        [edge('r', 'a'), edge('r', 'b')],
+      );
+      expect((await engine.executeFlow(legacy)).success, true);
+      expect(keys(), ['a', 'a', 'b']);
+    },
+  );
+
+  test('Nested loop recursion is rejected before input', () async {
+    for (final inner in [
+      repeat('inner', 1),
+      node(DesktopFlowNodeType.dataIterator, 'inner'),
+    ]) {
+      final f = graph(
+        [keyNode('a'), repeat('outer', 2), inner, keyNode('b')],
+        [
+          edge('a', 'outer'),
+          edge('outer', 'inner', 'body'),
+          edge('inner', 'b', 'body'),
+          edge('b', 'outer'),
+        ],
+      );
+      expect((await engine.executeFlow(f)).errorMessage, contains('Recursive'));
+    }
+    expect(input.actions, isEmpty);
+  });
+
+  test(
+    'Targeted search history preserves the field, bare search still launches',
+    () async {
+      for (final targeted in [true, false]) {
+        final f = (await storage.createFlowFromActionHistory('Search', [
+          {
+            'action': {
+              'type': 'hotkey',
+              'keys': ['win'],
+            },
+          },
+          {
+            'action': {
+              'type': 'type',
+              'text': 'Example',
+              if (targeted) 'targetName': 'Search messages',
+            },
+          },
+          {
+            'action': {
+              'type': 'hotkey',
+              'keys': ['enter'],
+            },
+          },
+        ]))!;
+        if (targeted) {
+          expect(f.nodes[1].keyboardConfig!.keys, ['win']);
+          expect(f.nodes[2].target!.name, 'Search messages');
+          expect(f.nodes[2].postAction, 'enter');
+        } else {
+          expect(f.nodes[1].appName, 'Example');
+        }
+      }
+    },
+  );
+
+  test(
+    'UI Detect only accepts complete desktop selectors before any input',
+    () async {
+      for (final target in [
+        const UITargetSelector(
+          mode: UITargetMode.browserDom,
+          browser: {'selector': '#name'},
+        ),
+        const UITargetSelector(mode: UITargetMode.coordinate, x: 10),
+        UITargetSelector.fromStableId(' '),
+        UITargetSelector.fromAttributes(name: ' '),
+      ]) {
+        final d = node(DesktopFlowNodeType.uiDetect, 'd')
+          ..target = target
+          ..detectAction = 'count';
+        final f = graph([keyNode('a'), d], [edge('a', 'd')]);
+        expect(
+          (await engine.executeFlow(f)).errorMessage,
+          contains('desktop target'),
+        );
+        expect(await importFixture(f.toJson()), isNull);
+      }
+      expect(input.actions, isEmpty);
+    },
+  );
+
+  test('Disabled visible controls can be counted, read and awaited', () async {
+    screen.enabled = false;
+    for (final action in ['count', 'extract_text', 'wait_until_visible']) {
+      final d = node(DesktopFlowNodeType.uiDetect, 'd')
+        ..target = UITargetSelector.fromAttributes(role: 'button')
+        ..detectAction = action
+        ..detectOutputKey = 'hit';
+      final t = node(
+        DesktopFlowNodeType.typeText,
+        't',
+        text: action == 'wait_until_visible' ? 'visible' : '{{hit}}',
+      )..autoDetectInput = false;
+      final r = await engine.executeFlow(graph([d, t], [edge('d', 't')]));
+      expect(r.success, true, reason: r.errorMessage);
+      expect(
+        input.actions.last.text,
+        action == 'count'
+            ? '2'
+            : action == 'extract_text'
+            ? 'Item1'
+            : 'visible',
+      );
+    }
+  });
+
+  test(
+    'Two visible targets each trigger once on separate idle observations',
+    () async {
+      for (final i in [1, 2]) {
+        await storage.saveFlow(
+          graph([keyNode(i == 1 ? 'a' : 'b')], [])
+            ..trigger = FlowTrigger(
+              type: FlowTriggerType.elementAppear,
+              armed: true,
+              elementMatch: UITargetSelector.fromStableId('id$i'),
+            ),
+        );
+      }
+      final triggers = service();
+      addTearDown(triggers.dispose);
+      await triggers.start();
+      await Future<void>.delayed(const Duration(milliseconds: 3200));
+      expect(keys(), unorderedEquals(['a', 'b']));
+      expect(screen.observations, greaterThan(1));
+    },
+  );
+
+  test(
     'Unsupported keyboard actions are rejected, missing legacy actions still press',
     () async {
       final json = graph([keyNode('a')], []).toJson();

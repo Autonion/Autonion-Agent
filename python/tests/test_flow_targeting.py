@@ -75,6 +75,18 @@ class FlowTargetTests(unittest.TestCase):
         agent._get_accessibility_tree()
         self.assertTrue(agent.last_tree_truncated)
 
+    def test_solid_color_and_invalid_threshold_never_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / 'template.png')
+            for color in ((255, 255, 255), (90, 55, 110), (0, 0, 0)):
+                self.assertTrue(cv2.imwrite(path, np.full((20, 20, 3), color, dtype=np.uint8)))
+                self.agent.handle_template_match({'payload': {'templatePath': path, 'threshold': .99}})
+                self.assertIn('contrast', self.agent.send_response.call_args.kwargs['error'])
+            self.assertTrue(cv2.imwrite(path, self.screen[30:50, 60:80, :3]))
+            for threshold in (-1, .499, 1.1, None, True, float('nan'), '0.9'):
+                self.agent.handle_template_match({'payload': {'templatePath': path, 'threshold': threshold}})
+                self.assertIn('threshold', self.agent.send_response.call_args.kwargs['error'])
+
     def test_left_and_above_primary(self):
         for region in (None, dict(x=20, y=20, width=50, height=50)):
             result = self.match(region=region)['data']
@@ -98,6 +110,29 @@ class FlowTargetTests(unittest.TestCase):
         data = dict(type='type', text='ok', replace=True, requiredFocusId='chosen')
         self.agent.handle_execute_action({'payload':dict(data, **args)})
         return self.agent.send_response.call_args.kwargs['success']
+
+    def test_wait_and_empty_input_never_mutate_fields(self):
+        wait = self.agent.handle_execute_action.__func__.__globals__['time'].sleep
+        for duration, seconds in [(0, 0), (100, .1), (None, 1), (25000, 10)]:
+            self.assertTrue(self.dispatch(type='wait', durationMs=duration))
+            wait.assert_called_with(seconds)
+        self.assertFalse(self.dispatch(type='wait', durationMs=-1))
+        for text in ('', None):
+            self.assertFalse(self.dispatch(text=text))
+        self.keys.hotkey.assert_not_called()
+        self.agent._type_text.assert_not_called()
+
+    def test_unknown_or_unmapped_keys_reject_entire_chord_before_dispatch(self):
+        self.keys.KEYBOARD_KEYS = ['ctrl', 'a', 'unsupported']
+        self.keys.platformModule.keyboardMapping = {'ctrl': 17, 'a': 65, 'unsupported': None}
+        for keys in (['ctrl','typo','a'], ['ctrl','unsupported','a'], [], 'ctrl', [None]):
+            for action in ('hotkey', 'key_down', 'key_up'):
+                self.assertFalse(self.dispatch(type=action, keys=keys))
+        self.keys.keyDown.assert_not_called()
+        self.keys.keyUp.assert_not_called()
+        self.keys.hotkey.assert_not_called()
+        self.assertTrue(self.dispatch(type='hotkey', keys=['Ctrl', 'A']))
+        self.keys.hotkey.assert_called_once_with('ctrl', 'a')
 
     def test_keys_held_then_released_in_reverse_order(self):
         self.keys.KEYBOARD_KEYS = ["shift", "a"]

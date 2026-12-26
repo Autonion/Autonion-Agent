@@ -194,6 +194,7 @@ void main() {
           edge('r', 'nested', 'body'),
           edge('nested', 'if', 'body'),
           edge('if', 'a', 'true'),
+          edge('if', 'nested', 'false'),
           edge('nested', 'b', 'done'),
         ],
       ),

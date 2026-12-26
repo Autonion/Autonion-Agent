@@ -55,6 +55,23 @@ class FlowStorageService {
     return p.join(_flowsDir.path, '$id.json');
   }
 
+  // A trigger refresh can briefly hold a Windows read handle when the
+  // next flow is replaced or removed. Retry only sharing violations.
+  Future<T> _retrySharingViolation<T>(Future<T> Function() operation) async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await operation();
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows ||
+            error.osError?.errorCode != 32 ||
+            attempt >= 5) {
+          rethrow;
+        }
+        await Future<void>.delayed(Duration(milliseconds: 10 << attempt));
+      }
+    }
+  }
+
   /// Save a flow to disk. Updates `updatedAt` timestamp.
   Future<void> saveFlow(DesktopFlow flow) async {
     final invalid = flow.configurationError;
@@ -66,7 +83,7 @@ class FlowStorageService {
     final temp = File('${file.path}.${const Uuid().v4()}.tmp');
     try {
       await temp.writeAsString(json, flush: true);
-      await temp.rename(file.path);
+      await _retrySharingViolation(() => temp.rename(file.path));
       _changes.add(flow.id);
     } finally {
       if (await temp.exists()) await temp.delete();
@@ -84,7 +101,7 @@ class FlowStorageService {
     }
 
     try {
-      final content = await file.readAsString();
+      final content = await _retrySharingViolation(() => file.readAsString());
       final json = jsonDecode(content) as Map<String, dynamic>;
       return DesktopFlow.fromJson(json);
     } catch (e) {
@@ -103,9 +120,15 @@ class FlowStorageService {
     await for (final entity in _flowsDir.list()) {
       if (entity is File && entity.path.endsWith('.json')) {
         try {
-          final content = await entity.readAsString();
+          final content = await _retrySharingViolation(
+            () => entity.readAsString(),
+          );
           final json = jsonDecode(content) as Map<String, dynamic>;
           flows.add(DesktopFlow.fromJson(json));
+        } on PathNotFoundException {
+          // Deleting a flow triggers a refresh. Another deletion can finish
+          // between listing this entry and reading its contents.
+          continue;
         } catch (e) {
           _log.warn(
             'FlowStorage',
@@ -126,7 +149,7 @@ class FlowStorageService {
     final file = File(_flowPath(id));
     if (await file.exists()) {
       final flow = await loadFlow(id);
-      await file.delete();
+      await _retrySharingViolation(() => file.delete());
       _changes.add(id);
       if (flow != null) await _deleteOwnedTemplates(id, flow);
       _log.info('FlowStorage', 'Deleted flow: $id');
@@ -420,19 +443,32 @@ class FlowStorageService {
 
         final type =
             (actionMap['type'] ?? actionMap['action'])?.toString() ?? '';
-        if (type == 'done' ||
-            type == 'needs_browser' ||
-            type == 'wait' && actionMap['durationMs'] == null) {
+        if (type == 'done' || type == 'needs_browser') {
           continue; // Skip non-actionable entries
         }
 
         final thought =
             entry['thought']?.toString() ?? actionMap['thought']?.toString();
-        if (type == 'wait' && (_asDouble(actionMap['durationMs']) ?? -1) < 0) {
-          onWarning?.call(
-            'A recorded delay cannot be negative. Check the wait duration.',
-          );
-          return null;
+        if (type == 'wait' && actionMap['durationMs'] != null) {
+          final duration = _asDouble(actionMap['durationMs']);
+          if (duration == null ||
+              !duration.isFinite ||
+              duration < 0 ||
+              duration != duration.truncateToDouble()) {
+            onWarning?.call(
+              'A recorded delay must be a whole number of milliseconds, zero or greater.',
+            );
+            return null;
+          }
+        }
+        if (type == 'click' || type == 'double_click') {
+          final button = (actionMap['button'] ?? 'left')
+              .toString()
+              .toLowerCase();
+          if (!const {'left', 'right', 'middle'}.contains(button)) {
+            onWarning?.call('Unsupported recorded mouse button "$button".');
+            return null;
+          }
         }
         if (type == 'scroll' && _targetFromAction(actionMap) == null) {
           onWarning?.call(
@@ -529,9 +565,13 @@ class FlowStorageService {
 
     switch (type) {
       case 'click':
+        final button = (actionMap['button'] ?? 'left').toString().toLowerCase();
         return DesktopFlowNode(
-          nodeType: DesktopFlowNodeType.click,
-          label: thought ?? 'Click',
+          nodeType: button == 'right'
+              ? DesktopFlowNodeType.rightClick
+              : DesktopFlowNodeType.click,
+          clickButton: button == 'right' ? 'left' : button,
+          label: thought ?? (button == 'right' ? 'Right Click' : 'Click'),
           x: x,
           y: y,
           target: _targetFromAction(actionMap),
@@ -540,6 +580,7 @@ class FlowStorageService {
       case 'double_click':
         return DesktopFlowNode(
           nodeType: DesktopFlowNodeType.doubleClick,
+          clickButton: (actionMap['button'] ?? 'left').toString().toLowerCase(),
           label: thought ?? 'Double Click',
           x: x,
           y: y,
@@ -640,14 +681,18 @@ class FlowStorageService {
           settleDelayMs: settleDelayMs,
         );
       case 'wait':
-        final delayMs = _asInt(actionMap['durationMs']) ?? 1000;
+        // Match the desktop driver's default and maximum without stacking
+        // a second settling pause onto an explicit wait.
+        final delayMs = (_asDouble(actionMap['durationMs']) ?? 1000)
+            .clamp(0, 10000)
+            .toInt();
         return DesktopFlowNode(
           nodeType: DesktopFlowNodeType.delay,
           label: thought ?? 'Wait',
           x: x,
           y: y,
-          delayMs: delayMs < 250 ? 250 : delayMs,
-          settleDelayMs: settleDelayMs,
+          delayMs: delayMs,
+          settleDelayMs: 0,
         );
       case 'launch_app':
         return DesktopFlowNode(
@@ -851,7 +896,12 @@ class FlowStorageService {
         final nextType =
             (nextAction['type'] ?? nextAction['action'])?.toString() ?? '';
 
-        if (nextType == 'type') {
+        // An explicit destination means this was a field edit. Preserve
+        // the Win key and the selected field when replaying that history.
+        if (nextType == 'type' &&
+            _targetFromAction(nextAction) == null &&
+            _nonEmpty(nextAction['targetRole']) == null &&
+            _nonEmpty(nextAction['targetControlType']) == null) {
           final afterNext = actionable[i + 2];
           final afterAction = afterNext['action'] as Map<String, dynamic>;
           final afterType =

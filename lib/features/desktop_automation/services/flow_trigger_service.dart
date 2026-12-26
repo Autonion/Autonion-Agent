@@ -206,7 +206,12 @@ class FlowTriggerService extends ChangeNotifier {
             null;
         if (!found) {
           if (screen.observationComplete) _visible.remove(flow.id);
-        } else if (_visible.add(flow.id)) {
+        } else if (!_visible.contains(flow.id) &&
+            !execution.isRunning &&
+            identical(_active[flow.id], flow)) {
+          // Only latch an accepted run. If two targets appear together, the
+          // next idle poll rechecks the second target against a fresh screen.
+          _visible.add(flow.id);
           unawaited(_fire(flow));
         }
       }

@@ -911,6 +911,28 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
       case DesktopFlowNodeType.click:
       case DesktopFlowNodeType.doubleClick:
       case DesktopFlowNodeType.rightClick:
+        if (node.nodeType != DesktopFlowNodeType.rightClick &&
+            (node.target?.mode != UITargetMode.browserDom ||
+                node.clickButton != 'left')) {
+          widgets.add(
+            _buildDropdown<String>(
+              label: 'Mouse button',
+              value: node.clickButton,
+              items: [
+                const DropdownMenuItem(value: 'left', child: Text('Left')),
+                if (node.target?.mode != UITargetMode.browserDom) ...const [
+                  DropdownMenuItem(value: 'middle', child: Text('Middle')),
+                  DropdownMenuItem(value: 'right', child: Text('Right')),
+                ],
+              ],
+              onChanged: (value) {
+                if (value == null) return;
+                node.clickButton = value;
+                provider.updateNode(node);
+              },
+            ),
+          );
+        }
         widgets.add(_buildTargetSection(provider, node));
         break;
 
@@ -1070,12 +1092,10 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
         if (node.target?.mode != UITargetMode.browserDom)
           _buildDropdown<String>(
             label: 'Post action',
-            value: node.postAction ?? 'none',
-            items: const [
-              DropdownMenuItem(value: 'none', child: Text('None')),
-              DropdownMenuItem(value: 'enter', child: Text('Press Enter')),
-              DropdownMenuItem(value: 'tab', child: Text('Press Tab')),
-              DropdownMenuItem(value: 'escape', child: Text('Press Escape')),
+            value: node.effectivePostAction,
+            items: [
+              for (final option in DesktopFlowNode.postActionOptions.entries)
+                DropdownMenuItem(value: option.key, child: Text(option.value)),
             ],
             onChanged: (val) {
               node.postAction = val;
@@ -1365,7 +1385,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
           children: [
             Expanded(
               child: Slider(
-                value: node.matchThreshold ?? 0.8,
+                value: (node.matchThreshold ?? 0.8).clamp(0.5, 1.0).toDouble(),
                 min: 0.5,
                 max: 1.0,
                 divisions: 10,
@@ -1377,7 +1397,7 @@ class _FlowBuilderScreenState extends State<FlowBuilderScreen> {
               ),
             ),
             Text(
-              '${((node.matchThreshold ?? 0.8) * 100).toInt()}%',
+              '${((node.matchThreshold ?? 0.8).clamp(0.5, 1.0) * 100).toInt()}%',
               style: const TextStyle(
                 color: AppColors.textPrimary,
                 fontSize: 12,

@@ -20,6 +20,7 @@ class PythonBridgeService {
   int _requestId = 0;
   final Map<int, Completer<dynamic>> _pendingRequests = {};
 
+  Future<void> _writes = Future.value();
   Future<void>? _initialization;
   Future<void>? _stopping;
   bool _ready = false;
@@ -99,11 +100,22 @@ class PythonBridgeService {
       if (payload != null) 'payload': payload,
     };
 
-    final jsonStr = jsonEncode(command);
-
     try {
-      _process!.stdin.writeln(jsonStr);
-      await _process!.stdin.flush();
+      final jsonStr = jsonEncode(command);
+      final process = _process;
+      // IOSink rejects writes during flush. Serialize just the writes, so
+      // observations and shortcut updates can still await replies independently.
+      final write = _writes.then<void>((_) async {
+        if (process == null || !identical(process, _process)) {
+          throw PythonBridgeException(
+            'Agent stopped before command was written',
+          );
+        }
+        process.stdin.writeln(jsonStr);
+        await process.stdin.flush();
+      });
+      _writes = write.catchError((Object _) {});
+      await write;
     } catch (e) {
       _pendingRequests.remove(id);
       throw PythonBridgeException('Failed to write to agent: $e');
@@ -247,6 +259,7 @@ class PythonBridgeService {
   }
 
   void _attachAgent(Process process) {
+    _writes = Future.value();
     _process = process;
 
     // Handle stdout (JSON responses)

@@ -134,7 +134,7 @@ class FlowBuilderProvider extends ChangeNotifier {
     await _writes;
     final flow = await _storage.loadFlow(id);
     if (flow != null) {
-      _normalizePorts(flow);
+      flow.normalizePorts();
       for (final unlock in flow.nodes.where(
         (n) => n.nodeType == DesktopFlowNodeType.unlock,
       )) {
@@ -158,51 +158,6 @@ class FlowBuilderProvider extends ChangeNotifier {
           flow.id == id &&
           identical(_currentFlow, flow)) {
         await runFlow();
-      }
-    }
-  }
-
-  /// Normalize legacy wires in memory without changing branch priority.
-  void _normalizePorts(DesktopFlow flow) {
-    for (final node in flow.nodes) {
-      if (node.nodeType != DesktopFlowNodeType.dataIterator &&
-          node.nodeType != DesktopFlowNodeType.repeat) {
-        if (node.nodeType != DesktopFlowNodeType.conditional) {
-          final edges = flow.outgoingEdges(node.id);
-          final primary = edges
-              .where(
-                (edge) =>
-                    edge.id != node.onFailureEdgeId &&
-                    const {
-                      'true',
-                      'success',
-                    }.contains(edge.label?.toLowerCase()),
-              )
-              .firstOrNull;
-          for (final edge in edges) {
-            final label = (edge.label ?? '').toLowerCase();
-            if (edge.id == node.onFailureEdgeId || label == 'false') {
-              edge.label = 'failure';
-            } else if (label.isEmpty && primary != null) {
-              // An earlier builder could leave a shadow wire behind after a rewire.
-              flow.edges.remove(edge);
-            } else if (label.isEmpty || label == 'true' || label == 'success') {
-              edge.label = 'success';
-            }
-          }
-        }
-        continue;
-      }
-
-      final outgoing = flow.outgoingEdges(node.id).toList();
-      final hasBody = outgoing.any((e) => e.label?.toLowerCase() == 'body');
-      if (hasBody) continue; // already migrated
-
-      for (final edge in outgoing) {
-        if (edge.label?.toLowerCase() == 'success') {
-          edge.label = 'body';
-          break; // only rename the first success edge
-        }
       }
     }
   }

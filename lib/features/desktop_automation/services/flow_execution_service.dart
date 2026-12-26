@@ -211,15 +211,14 @@ class FlowExecutionService extends ChangeNotifier {
       if (!reachable.add(nodeId)) continue;
       final node = nodesById[nodeId]!;
       if (node.nodeType == DesktopFlowNodeType.done) continue;
-      if (node.onFailureEdgeId != null) {
-        final failure = flow.findEdge(node.onFailureEdgeId!);
-        if (failure != null && failure.fromNodeId != node.id) {
-          throw FlowExecutionException(
-            'Invalid failure connection for ${node.label}.',
-          );
-        }
-      }
       if (node.nodeType == DesktopFlowNodeType.conditional) {
+        for (final output in ['true', 'false']) {
+          if (_port(node, flow, output) == null) {
+            throw FlowExecutionException(
+              'Conditional node "${node.label}" has no $output branch. Connect it to an action or Done.',
+            );
+          }
+        }
         queue.addAll(flow.nextNodes(node.id).map((n) => n.id));
         continue;
       }
@@ -252,6 +251,7 @@ class FlowExecutionService extends ChangeNotifier {
   // A Body is its own traversal. Returning to its owner is a valid back edge,
   // but following ordinary ports around a cycle can never end safely.
   void _validatePaths(DesktopFlow flow, DesktopFlowNode start) {
+    final nestedLoops = <String, Set<DesktopFlowNode>>{};
     void checkPath(DesktopFlowNode first, {DesktopFlowNode? owner}) {
       final exit = owner == null ? null : _loopDone(owner, flow);
       final visiting = <String>{};
@@ -276,6 +276,7 @@ class FlowExecutionService extends ChangeNotifier {
         }
         if (node.nodeType == DesktopFlowNodeType.repeat ||
             node.nodeType == DesktopFlowNodeType.dataIterator) {
+          if (owner != null) (nestedLoops[owner.id] ??= {}).add(node);
           visit(_loopDone(node, flow));
           visit(_resolveFailureBranch(node, flow));
         } else if (node.nodeType == DesktopFlowNodeType.conditional) {
@@ -301,6 +302,29 @@ class FlowExecutionService extends ChangeNotifier {
           loop.nodeType == DesktopFlowNodeType.dataIterator) {
         checkPath(_loopBody(loop, flow)!, owner: loop);
       }
+    }
+
+    // An ordinary return to the current loop is legal. A chain of Body
+    // invocations returning to a still-active ancestor is recursion.
+    final chain = <String>{};
+    final checked = <String>{};
+    void checkNesting(DesktopFlowNode loop) {
+      if (checked.contains(loop.id)) return;
+      if (!chain.add(loop.id)) {
+        final kind = loop.nodeType == DesktopFlowNodeType.repeat
+            ? 'Repeat'
+            : 'iterator';
+        throw FlowExecutionException('Recursive $kind cycle at ${loop.label}');
+      }
+      for (final child in nestedLoops[loop.id] ?? const <DesktopFlowNode>{}) {
+        checkNesting(child);
+      }
+      chain.remove(loop.id);
+      checked.add(loop.id);
+    }
+
+    for (final loop in flow.nodes.where((n) => nestedLoops.containsKey(n.id))) {
+      checkNesting(loop);
     }
   }
 
@@ -380,6 +404,8 @@ class FlowExecutionService extends ChangeNotifier {
       if (startNode == null) {
         throw FlowExecutionException('Flow has no Start node');
       }
+      final portError = flow.normalizePorts();
+      if (portError != null) throw FlowExecutionException(portError);
       // Diagnose missing loop ports before reporting the actions they orphan.
       for (final loop in flow.nodes) {
         if (loop.nodeType == DesktopFlowNodeType.dataIterator ||
@@ -757,53 +783,19 @@ class FlowExecutionService extends ChangeNotifier {
   DesktopFlowNode? _resolveSuccessBranch(
     DesktopFlowNode node,
     DesktopFlow flow,
-  ) {
-    return _resolveLabeledBranch(node, flow, const ['success', 'true']) ??
-        _resolveUnlabeledBranch(node, flow);
-  }
+  ) => _port(node, flow, 'success');
 
   DesktopFlowNode? _resolveFailureBranch(
     DesktopFlowNode node,
     DesktopFlow flow,
-  ) {
-    if (node.onFailureEdgeId != null) {
-      final explicitEdge = flow.findEdge(node.onFailureEdgeId!);
-      final explicitTarget = explicitEdge == null
-          ? null
-          : flow.findNode(explicitEdge.toNodeId);
-      if (explicitTarget != null) return explicitTarget;
-    }
-    return _resolveLabeledBranch(node, flow, const ['failure', 'false']);
-  }
+  ) => _port(node, flow, 'failure');
 
-  DesktopFlowNode? _resolveLabeledBranch(
-    DesktopFlowNode node,
-    DesktopFlow flow,
-    List<String> labels,
-  ) {
-    for (final edge in flow.outgoingEdges(node.id)) {
-      final label = edge.label?.toLowerCase();
-      if (edge.id == node.onFailureEdgeId) continue;
-      if (label != null && labels.contains(label)) {
-        final target = flow.findNode(edge.toNodeId);
-        if (target != null) return target;
-      }
-    }
-    return null;
-  }
-
-  DesktopFlowNode? _resolveUnlabeledBranch(
-    DesktopFlowNode node,
-    DesktopFlow flow,
-  ) {
-    for (final edge in flow.outgoingEdges(node.id)) {
-      if (edge.id != node.onFailureEdgeId &&
-          (edge.label == null || edge.label!.isEmpty)) {
-        final target = flow.findNode(edge.toNodeId);
-        if (target != null) return target;
-      }
-    }
-    return null;
+  DesktopFlowNode? _port(DesktopFlowNode node, DesktopFlow flow, String label) {
+    final edge = flow
+        .outgoingEdges(node.id)
+        .where((e) => e.label == label)
+        .firstOrNull;
+    return edge == null ? null : flow.findNode(edge.toNodeId);
   }
 
   Future<ScreenState> _getFlowScreenState(AutomationTier tier) {
@@ -1147,7 +1139,7 @@ class FlowExecutionService extends ChangeNotifier {
         y: targetParams['y'] as double?,
         targetStableId: targetParams['targetStableId'] as String?,
         coordinateSpace: 'screen',
-        button: clickType == 'right_click' ? 'right' : 'left',
+        button: clickType == 'right_click' ? 'right' : node.clickButton,
       ),
     );
     // For double-click, click twice quickly
@@ -1160,7 +1152,7 @@ class FlowExecutionService extends ChangeNotifier {
           y: targetParams['y'] as double?,
           targetStableId: targetParams['targetStableId'] as String?,
           coordinateSpace: 'screen',
-          button: 'left',
+          button: node.clickButton,
         ),
       );
     }
@@ -1168,11 +1160,16 @@ class FlowExecutionService extends ChangeNotifier {
 
   Future<void> _executeTypeText(DesktopFlowNode node) async {
     final resolvedText = _substituteContextVariables(node.text ?? '');
+    if (resolvedText.isEmpty) {
+      throw const FlowExecutionException(
+        'Type Text resolved to empty text. No input was sent.',
+      );
+    }
     if (node.target?.mode == UITargetMode.browserDom) {
       await _browserRequest('fill', node.target!, {
         'text': resolvedText,
         if (!node.replaceText) 'replace': false,
-        'postAction': node.postAction ?? 'none',
+        'postAction': node.effectivePostAction,
       });
       return;
     }
@@ -1227,8 +1224,8 @@ class FlowExecutionService extends ChangeNotifier {
     );
 
     // Post-action: send a key press after typing (e.g. Enter to submit)
-    final postAction = node.postAction;
-    if (postAction != null && postAction != 'none' && postAction.isNotEmpty) {
+    final postAction = node.effectivePostAction;
+    if (postAction != 'none') {
       await _delayInterruptibly(const Duration(milliseconds: 100));
       _log.info('FlowExec', 'TypeText: post-action "$postAction"');
       await _dispatchInput(
@@ -1800,23 +1797,9 @@ class FlowExecutionService extends ChangeNotifier {
     }
     final conditionMet = await _evaluateCondition(condNode);
 
-    DesktopFlowEdge? trueEdge;
-    DesktopFlowEdge? falseEdge;
-    for (final edge in outEdges) {
-      final label = edge.label?.toLowerCase();
-      if (label == 'true' || label == 'success') trueEdge = edge;
-      if (label == 'false' || label == 'failure') falseEdge = edge;
-    }
-
-    final legacy = outEdges
-        .where(
-          (e) => (e.label ?? '').isEmpty && e.id != condNode.onFailureEdgeId,
-        )
-        .iterator;
-    if (trueEdge == null && legacy.moveNext()) trueEdge = legacy.current;
-    if (falseEdge == null && legacy.moveNext()) falseEdge = legacy.current;
-
-    final targetEdge = conditionMet ? trueEdge : falseEdge;
+    final targetEdge = outEdges
+        .where((edge) => edge.label == (conditionMet ? 'true' : 'false'))
+        .firstOrNull;
     if (targetEdge == null) {
       throw FlowExecutionException(
         'Conditional node "${condNode.label}" has no ${conditionMet ? "true" : "false"} branch',
@@ -2019,13 +2002,9 @@ class FlowExecutionService extends ChangeNotifier {
       'UI Detect: action=$action target=${node.target?.summary ?? "none"}',
     );
 
-    // Guard: fail early if no attributes are configured
-    if (node.target == null ||
-        (node.target!.mode == UITargetMode.uiaAttribute &&
-            !node.target!.hasAnyAttribute)) {
-      throw FlowExecutionException(
-        'UI Detect: No target attributes configured. '
-        'Please pick an element or set attributes (name, role, automationId, className) first.',
+    if (node.target?.isDesktopSelector != true) {
+      throw const FlowExecutionException(
+        'UI Detect requires a valid desktop target.',
       );
     }
 
@@ -2058,7 +2037,10 @@ class FlowExecutionService extends ChangeNotifier {
       matches = <UIElement>[];
       if (node.target != null) {
         for (final element in screenState.elements) {
-          if (element.isOffscreen || !element.isEnabled) continue;
+          if (element.isOffscreen ||
+              (action == 'click_first' && !element.isEnabled)) {
+            continue;
+          }
           if (_isSystemSurfaceElement(element)) continue;
           if (_elementMatchesTarget(element, node.target!)) {
             matches.add(element);
@@ -2127,6 +2109,7 @@ class FlowExecutionService extends ChangeNotifier {
         break;
 
       case 'wait_until_visible':
+        if (matches.isNotEmpty) return;
         // Poll for the element to appear (up to 10 seconds)
         const maxWait = Duration(seconds: 10);
         final start = DateTime.now();
@@ -2134,12 +2117,7 @@ class FlowExecutionService extends ChangeNotifier {
           final state = await _getFlowScreenState(
             AutomationTier.accessibilityOnly,
           );
-          final found = state.elements.any(
-            (e) =>
-                !e.isOffscreen &&
-                e.isEnabled &&
-                _elementMatchesTarget(e, node.target!),
-          );
+          final found = visibleTarget(state.elements, node.target) != null;
           if (found) {
             _log.info('FlowExec', 'UI Detect: Element became visible');
             return;
@@ -2322,7 +2300,7 @@ class FlowExecutionService extends ChangeNotifier {
       throw FlowExecutionException('Iterator delay cannot be negative.');
     }
     final body = _loopBody(node, flow);
-    final done = _resolveLabeledBranch(node, flow, const ['done']);
+    final done = _loopDone(node, flow);
     if (body == null || body.id == node.id || body.id == done?.id) {
       throw FlowExecutionException(
         'Connect the Data Iterator Body output to the per-record actions.',
@@ -2333,6 +2311,18 @@ class FlowExecutionService extends ChangeNotifier {
     if (children.isEmpty) {
       throw FlowExecutionException(
         'Data Iterator found no items. Preview the selected container and filters.',
+      );
+    }
+    if (config.clickEachItem &&
+        node.containerTarget!.mode == UITargetMode.browserDom &&
+        children.any(
+          (item) =>
+              item is! Map ||
+              item['members'] is! List ||
+              (item['members'] as List).length != config.groupSize,
+        )) {
+      throw const FlowExecutionException(
+        'Browser record identity unavailable. Reload the updated Autonion extension and preview again.',
       );
     }
     final savedContext = Map<String, String>.from(_executionContext);
@@ -2373,7 +2363,7 @@ class FlowExecutionService extends ChangeNotifier {
           if (config.clickEachItem) {
             if (node.containerTarget!.mode == UITargetMode.browserDom) {
               await _browserRequest(
-                'click',
+                'clickRecord',
                 UITargetSelector(
                   mode: UITargetMode.browserDom,
                   browser: {
@@ -2381,6 +2371,10 @@ class FlowExecutionService extends ChangeNotifier {
                     'selector': child['selector'],
                   },
                 ),
+                {
+                  'container': node.containerTarget!.browser!['selector'],
+                  'members': child['members'],
+                },
               );
             } else {
               final x = (child['centerX'] as num?)?.toDouble();
@@ -2444,21 +2438,10 @@ class FlowExecutionService extends ChangeNotifier {
   }
 
   DesktopFlowNode? _loopBody(DesktopFlowNode loop, DesktopFlow flow) =>
-      _resolveLabeledBranch(loop, flow, const ['body']) ??
-      _resolveSuccessBranch(loop, flow);
+      _port(loop, flow, 'body');
 
-  DesktopFlowNode? _loopDone(DesktopFlowNode loop, DesktopFlow flow) {
-    final done = _resolveLabeledBranch(loop, flow, const ['done']);
-    if (done != null || loop.nodeType != DesktopFlowNodeType.repeat) {
-      return done;
-    }
-    // Legacy Repeat graphs could use two unlabeled edges, body then exit.
-    final edges = flow
-        .outgoingEdges(loop.id)
-        .where((e) => (e.label ?? '').isEmpty && e.id != loop.onFailureEdgeId)
-        .toList();
-    return edges.length > 1 ? flow.findNode(edges[1].toNodeId) : null;
-  }
+  DesktopFlowNode? _loopDone(DesktopFlowNode loop, DesktopFlow flow) =>
+      _port(loop, flow, 'done');
 
   final _activeLoops = <String, String?>{};
   Future<DesktopFlowNode?> _runLoop(

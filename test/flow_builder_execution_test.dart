@@ -179,6 +179,45 @@ void main() {
   });
 
   test(
+    'Browser iterator forwards the record identity and never falls back to unguarded clicks',
+    () async {
+      iterator.dataIteratorConfig = iterator.dataIteratorConfig!.copyWith({
+        'clickEachItem': true,
+      });
+      final unsupported = await execution.executeFlow(flow);
+      expect(unsupported.errorMessage, contains('identity'));
+      expect(browser.calls.map((c) => c['operation']), ['extract']);
+      browser.calls.clear();
+      for (var i = 0; i < browser.rows.length; i++) {
+        browser.rows[i]['selector'] = '#row$i';
+        browser.rows[i]['members'] = [
+          {'selector': '#row$i', 'id': 'row-$i'},
+        ];
+      }
+      final r = await execution.executeFlow(flow);
+      expect(r.success, true, reason: r.errorMessage);
+      final clicks = browser.calls
+          .where((c) => c['operation'] == 'clickRecord')
+          .toList();
+      expect(clicks.length, 2);
+      expect(clicks.last['members'], browser.rows.last['members']);
+      expect(clicks.last['container'], '#people');
+      expect(clicks.last['target']['selector'], '#row1');
+      expect(browser.calls.any((c) => c['operation'] == 'click'), false);
+    },
+  );
+
+  test(
+    'Empty iterator output does not erase a destination or advance the body',
+    () async {
+      (browser.rows.first['fields'] as Map)['first_name'] = '';
+      final result = await execution.executeFlow(flow);
+      expect(result.success, false);
+      expect(browser.calls.map((c) => c['operation']), ['extract']);
+    },
+  );
+
+  test(
     'DOM iterator fills each destination field in order and follows Done exactly once',
     () async {
       final result = await execution.executeFlow(flow);

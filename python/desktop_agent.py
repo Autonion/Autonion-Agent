@@ -310,8 +310,11 @@ class DesktopAgent:
 
         try:
             if action_type == "wait":
-                duration_ms = int(payload.get("durationMs") or 1000)
-                time.sleep(max(0, min(duration_ms, 10000)) / 1000.0)
+                requested = payload.get("durationMs")
+                duration_ms = 1000 if requested is None else int(requested)
+                if duration_ms < 0:
+                    raise ValueError("Wait duration cannot be negative")
+                time.sleep(min(duration_ms, 10000) / 1000.0)
             elif action_type in ("click", "double_click", "right_click"):
                 clicks = 2 if action_type == "double_click" else 1
                 button = "right" if action_type == "right_click" else payload.get("button") or "left"
@@ -319,6 +322,9 @@ class DesktopAgent:
             elif action_type in ("drag", "touch_swipe", "wheel_swipe"):
                 self._drag(payload)
             elif action_type == "type":
+                text = payload.get("text")
+                if not isinstance(text, str) or not text:
+                    raise ValueError("Type requires nonempty text")
                 if self._has_start_target(payload):
                     self._click(payload, clicks=1, button="left")
                     time.sleep(0.1)
@@ -329,16 +335,26 @@ class DesktopAgent:
                     time.sleep(0.05)
                     if payload.get("requiredFocusId"):
                         self._require_input_focus(payload["requiredFocusId"])
-                self._type_text(str(payload.get("text") or ""))
+                self._type_text(text)
             elif action_type == "scroll":
                 action_result = self._scroll(payload)
-            elif action_type in ("key_down", "key_up"):
-                keys = [str(key).lower() for key in payload.get("keys") or []]
-                if not keys or any(key not in pyautogui.KEYBOARD_KEYS for key in keys):
+            elif action_type in ("key_down", "key_up", "hotkey"):
+                raw = payload.get("keys")
+                if not isinstance(raw, list) or not raw or not all(isinstance(k, str) for k in raw):
+                    raise ValueError("Keyboard action requires a list of keys")
+                keys = [key.lower() for key in raw]
+                mapping = getattr(getattr(pyautogui, "platformModule", None), "keyboardMapping", None)
+                # Windows can list names for keys that have no virtual-key mapping.
+                if any(key not in pyautogui.KEYBOARD_KEYS or
+                       (isinstance(mapping, dict) and mapping.get(key) is None) for key in keys):
                     raise ValueError("Unknown keyboard key")
                 held = []
                 try:
-                    if action_type == "key_down":
+                    if action_type == "hotkey":
+                        if payload.get("requiredFocusId"):
+                            self._require_input_focus(payload["requiredFocusId"])
+                        pyautogui.hotkey(*keys)
+                    elif action_type == "key_down":
                         for key in keys:
                             pyautogui.keyDown(key, _pause=False)
                             held.append(key)
@@ -348,13 +364,6 @@ class DesktopAgent:
                     if action_type == "key_up" or len(held) != len(keys):
                         for key in reversed(held):
                             pyautogui.keyUp(key, _pause=False)
-            elif action_type == "hotkey":
-                if payload.get("requiredFocusId"):
-                    self._require_input_focus(payload["requiredFocusId"])
-                keys = payload.get("keys") or []
-                if not keys:
-                    raise ValueError("hotkey requires keys")
-                pyautogui.hotkey(*[str(k).lower() for k in keys])
             elif action_type == "launch_app":
                 self._launch_app(payload)
             elif action_type == "take_screenshot":
@@ -3305,6 +3314,8 @@ class DesktopAgent:
         search_region = payload.get("searchRegion")
 
         try:
+            if type(threshold) not in (int, float) or not 0.5 <= threshold <= 1.0:
+                raise ValueError("Visual match threshold must be between 0.5 and 1.0")
             import cv2
             import numpy as np
 
@@ -3345,6 +3356,10 @@ class DesktopAgent:
 
             if any(t > s for t, s in zip(template.shape[:2], screen_img.shape[:2])):
                 raise ValueError("Visual template is larger than the search region")
+            # Normalized correlation is undefined when every channel is
+            # constant. OpenCV may return a perfect match at every location.
+            if not np.any(np.ptp(template, axis=(0, 1))):
+                raise ValueError("Template has no contrast. Capture an area with distinct features.")
             # Run template matching
             result = cv2.matchTemplate(screen_img, template, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(result)

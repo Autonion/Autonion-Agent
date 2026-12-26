@@ -74,6 +74,39 @@ Future<void> until(bool Function() predicate) async {
 
 void main() {
   test(
+    'Concurrent hotkey cleanup, observations and input serialize writes only',
+    () async {
+      final process = FakeAgentProcess();
+      final bridge = PythonBridgeService(
+        log: LoggingService(),
+        processFactory: () async => process,
+      );
+      await bridge.init();
+      try {
+        const commands = [
+          'flow_hotkeys',
+          'observe_flow_target',
+          'get_foreground_hwnd',
+          'execute_action',
+        ];
+        final responses = Future.wait([
+          for (final action in commands) bridge.sendCommand(action),
+        ]);
+        await until(() => process.commands.length == commands.length + 1);
+        final messages = process.commands.skip(1);
+        expect(messages.map((m) => m['action']), commands);
+        for (final m in messages.toList().reversed) {
+          process.reply(m['id'], m['action']);
+        }
+        expect(await responses, commands);
+      } finally {
+        await bridge.stop();
+        await process.dispose();
+      }
+    },
+  );
+
+  test(
     'native distance and measured result cross the actual input bridge',
     () async {
       final process = FakeAgentProcess();

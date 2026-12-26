@@ -187,6 +187,21 @@ void main() {
       );
       expect(report['dom'], true);
       final extra = report['extras'];
+      expect(extra['guarded'], true);
+      expect(extra['double'], true);
+      expect(extra['states'], ['true', 'false']);
+      expect(extra['lines'], ['First Last', 'New York']);
+      pass(
+        '61 63 67 68 Stale row and second click blocked, checkbox states and lines retained',
+      );
+      expect(extra['constrained'], true);
+      expect(extra['focusAppend'], true);
+      expect(extra['richAppend'], true);
+      expect(extra['tableSpans'], ['10', '15', '25']);
+      expect(extra['sparse'], '10');
+      pass(
+        '49 50 51 52 Protected controls, focus changes, rich text, merged tables and sparse grids passed',
+      );
       expect(extra['rows'], 1);
       expect(extra['columns'], 'Ada Lovelace');
       expect(extra['records'], 'ABC');
@@ -213,6 +228,35 @@ void main() {
         }
       }
 
+      final flat = File('${root.path}/solid.png');
+      await flat.writeAsBytes(
+        base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAJ0lEQVQYGXXBAQEAAAABIP6PzgJV5CvyFfmKfEW+Il+Rr8hX5CvyDbQ9He1IP/R9AAAAAElFTkSuQmCC',
+        ),
+      );
+      final image = node(DesktopFlowNodeType.visualTrigger, 'a')
+        ..templateImagePath = flat.path
+        ..visualAction = 'assert_exists'
+        ..matchThreshold = .99;
+      await check(graph([image], []), 'contrast');
+      image.matchThreshold = -1;
+      await check(graph([keyNode('v'), image], [edge('v', 'a')]), 'threshold');
+      final blank = node(DesktopFlowNodeType.typeText, 'a', text: '')
+        ..autoDetectInput = false
+        ..postAction = 'enter';
+      await check(graph([keyNode('v'), blank], [edge('v', 'a')]), 'Enter text');
+      final missing = node(DesktopFlowNodeType.conditional, 'cond')
+        ..target = UITargetSelector.fromAttributes(name: 'Never click');
+      await check(
+        graph(
+          [keyNode('v'), missing, keyNode('a')],
+          [edge('v', 'cond'), edge('cond', 'a', 'false')],
+        ),
+        'no true branch',
+      );
+      pass(
+        '59 60 62 65 Flat templates, threshold errors, blank submissions and missing branches blocked',
+      );
       final keyboardFile = File('${root.path}/keyboard.json');
       final keyboard = graph([keyNode('p')], []).toJson();
       final config = keyboard['nodes'][1]['keyboardConfig'] as Map;
@@ -255,7 +299,100 @@ void main() {
         );
         await check(f, entry.value);
       }
+      for (final bad in [
+        node(DesktopFlowNodeType.click, 'bad')
+          ..target = UITargetSelector.region(100, 200, 100, 0),
+        node(DesktopFlowNodeType.typeText, 'bad', text: 'bad')
+          ..postAction = 'delete',
+        node(DesktopFlowNodeType.uiDetect, 'bad')
+          ..detectAction = 'count'
+          ..target = UITargetSelector.fromStableId(' '),
+      ]) {
+        await check(
+          graph([keyNode('v'), bad], [edge('v', 'bad')]),
+          bad.configurationError!,
+        );
+      }
+      final badFile = File('${root.path}/invalid.json');
+      for (final field in ['mode', 'itemMode', 'direction']) {
+        final selector = field == 'mode';
+        final data = graph([
+          node(
+            selector
+                ? DesktopFlowNodeType.click
+                : DesktopFlowNodeType.dataIterator,
+            'bad',
+          ),
+        ], []).toJson();
+        data['nodes'][1][selector ? 'target' : 'dataIteratorConfig'] = {
+          field: 'custom',
+          'x': 12,
+          'y': 14,
+        };
+        await badFile.writeAsString(jsonEncode(data));
+        expect(await storage.importFlowFromFile(badFile.path), isNull);
+      }
+      await check(
+        graph(
+          [
+            keyNode('v'),
+            node(DesktopFlowNodeType.conditional, 'if')..target = target,
+            keyNode('a'),
+            keyNode('b'),
+          ],
+          [
+            edge('v', 'if'),
+            edge('if', 'a', 'true'),
+            edge('if', 'b', 'success'),
+          ],
+        ),
+        'Multiple connections',
+      );
+      await check(
+        graph(
+          [
+            keyNode('v'),
+            node(DesktopFlowNodeType.repeat, 'A'),
+            node(DesktopFlowNodeType.repeat, 'B'),
+          ],
+          [edge('v', 'A'), edge('A', 'B', 'body'), edge('B', 'A', 'body')],
+        ),
+        'Recursive Repeat',
+      );
+      final recorded = (await storage.createFlowFromActionHistory(
+        'Targeted typing',
+        [
+          {
+            'action': {
+              'type': 'hotkey',
+              'keys': ['win'],
+            },
+          },
+          {
+            'action': {
+              'type': 'type',
+              'targetName': 'Autonion sample text',
+              'text': 'Example',
+            },
+          },
+          {
+            'action': {
+              'type': 'hotkey',
+              'keys': ['enter'],
+            },
+          },
+        ],
+      ))!;
+      expect(recorded.nodes[2].target!.name, 'Autonion sample text');
+      expect(recorded.nodes[2].postAction, 'enter');
+      expect(
+        recorded.nodes.any((n) => n.nodeType == DesktopFlowNodeType.launchApp),
+        false,
+      );
       expect(input.actions, isEmpty);
+      pass(
+        '44 45 46 47 48 54 55 57 Invalid settings, wires and recursion stopped before input, recorded field retained',
+      );
       expect(report['text'], 'seed');
       expect(report['edits'], 0);
       expect(report['validPress'], 0);
@@ -390,6 +527,21 @@ void main() {
       detect.detectAction = 'extract_text';
       await check(graph([detect, write], [edge('detect', 'write')]));
       await waitFor(() => report['text'] == 'Never click', 'Detect text');
+      detect.target = UITargetSelector.fromAttributes(
+        name: 'Disabled fixture button',
+      );
+      detect.detectAction = 'count';
+      await check(graph([detect, write], [edge('detect', 'write')]));
+      await waitFor(() => report['text'] == '1', 'Count disabled button');
+      detect.detectAction = 'extract_text';
+      await check(graph([detect, write], [edge('detect', 'write')]));
+      await waitFor(
+        () => report['text'] == 'Disabled fixture button',
+        'Read disabled button',
+      );
+      detect.detectAction = 'wait_until_visible';
+      await check(graph([detect], []));
+      pass('56 Count, read and wait found a visible disabled button');
       await check(graph([field..text = 'goodaaaacef'], []));
       await waitFor(() => report['text'] == 'goodaaaacef', 'Restore field');
       final pressed = keyNode('shift')
@@ -409,6 +561,41 @@ void main() {
       expect(report['heldCount'], 1);
       pass(
         'Detect outputs and ${report['hold'].round()} ms keyboard hold passed',
+      );
+      final invalidChord = keyNode('test')
+        ..keyboardConfig = const KeyboardNodeConfig(
+          keys: ['shift', 'not_a_real_key', 'p'],
+        );
+      await check(graph([invalidChord], []), 'Unknown keyboard key');
+      expect(report['validPress'], 2);
+      final mouseTest = (await storage.createFlowFromActionHistory(
+        'Mouse test',
+        [
+          for (final button in ['right', 'middle', 'left'])
+            {
+              'action': {
+                'type': 'click',
+                'button': button,
+                'targetName': 'Mouse replay test',
+              },
+            },
+          {
+            'action': {'type': 'wait', 'durationMs': 100},
+          },
+          {
+            'action': {'type': 'wait'},
+          },
+        ],
+      ))!;
+      final waits = mouseTest.nodes.where(
+        (n) => n.nodeType == DesktopFlowNodeType.delay,
+      );
+      expect(waits.map((n) => n.delayMs), [100, 1000]);
+      expect(waits.map((n) => n.settleDelayMs), everyElement(0));
+      await check((await storage.loadFlow(mouseTest.id))!);
+      expect(report['buttons'], [2, 1, 0]);
+      pass(
+        '58 64 66 Right, middle and left mouse replay, invalid shortcut and wait durations passed',
       );
       final auto = FlowTriggerService(
         storage: storage,
@@ -439,12 +626,24 @@ void main() {
             name: 'Flow watch beacon',
           ),
         );
+      final twin = graph([keyNode('y')], [])
+        ..trigger = FlowTrigger(
+          type: FlowTriggerType.elementAppear,
+          armed: true,
+          elementMatch: UITargetSelector.fromAttributes(
+            name: 'Simultaneous beacon',
+          ),
+        );
       await storage.saveFlow(watch);
+      await storage.saveFlow(twin);
       await Future<void>.delayed(const Duration(milliseconds: 1200));
       expect(report['appearances'], 0);
       expect(report['ticks'], 2);
       beacon = true;
-      await waitFor(() => report['appearances'] == 1, 'First appearance');
+      await waitFor(
+        () => report['appearances'] == 1 && report['twins'] == 1,
+        'First pair of appearances',
+      );
       await Future<void>.delayed(const Duration(milliseconds: 1600));
       expect(report['appearances'], 1);
       beacon = false;
@@ -462,7 +661,12 @@ void main() {
       );
       await Future<void>.delayed(const Duration(milliseconds: 2200));
       beacon = true;
-      await waitFor(() => report['appearances'] == 2, 'Second appearance');
+      await waitFor(
+        () => report['appearances'] == 2 && report['twins'] == 2,
+        'Second pair of appearances',
+      );
+      await storage.deleteFlow(twin.id);
+      pass('53 Both simultaneous appearance triggers fired once each, twice');
       await storage.deleteFlow(watch.id);
       pass('Schedule, disable and two separate appearances passed');
       final scan = await bridge.sendCommand('observe_flow_target');
@@ -569,6 +773,7 @@ void main() {
       expect(report['enters'], 0);
       expect(report['ticks'], 2);
       expect(report['appearances'], 2);
+      expect(report['twins'], 2);
       expect(report['shortcuts'], 1);
       expect(result.stepsExecuted, report['loops']);
       pass(
