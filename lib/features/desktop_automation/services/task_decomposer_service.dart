@@ -28,6 +28,7 @@ class TaskDecomposerService {
   static const _conjunctionPatterns = [
     r'\s+and\s+then\s+',
     r'\s+and\s+after\s+that\s+',
+    r'\s+and\s+(?=(?:type|write|press|select|click|launch|open|start|draw|take|capture|scroll|calculate)\b)',
     r'\s+after\s+that\s+',
     r'\s+then\s+',
     r'\s+next\s+',
@@ -39,7 +40,7 @@ class TaskDecomposerService {
   ];
 
   static const _actionVerbs = {
-    'open', 'launch', 'start', 'run',
+    'open', 'launch', 'start', 'run', 'calculate',
     'create', 'make', 'compose',
     'search', 'find', 'look', 'check',
     'go', 'navigate', 'switch',
@@ -160,7 +161,8 @@ class TaskDecomposerService {
   }
 
   List<String> _splitByVerbBoundaries(String command) {
-    final words = command.split(RegExp(r'\s+'));
+    final protected = _protectQuotedText(command);
+    final words = protected.text.split(RegExp(r'\s+'));
     if (words.length < 3) return [command];
 
     final boundaries = [0];
@@ -196,7 +198,9 @@ class TaskDecomposerService {
     });
     if (hasInvalidFragment) return [command];
 
-    return fragments;
+    // A preamble ("please", "can you") isn't a separate action.
+    if (!_hasActionVerb(fragments.first)) return [command];
+    return fragments.map(protected.restore).toList();
   }
 
   bool _hasActionVerb(String text) {

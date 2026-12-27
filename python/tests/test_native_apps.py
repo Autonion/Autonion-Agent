@@ -24,6 +24,37 @@ class NativeAppTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Multiple'):
             resolve_app('ChatGPT', [self.app, other])
 
+    def test_aliases_preserve_exact_matches_ambiguity_and_native_identity(self):
+        for alias, label in [('chrome', 'Google Chrome'), ('ms paint', 'Paint'),
+                             ('calc', 'Calculator'), ('vlc', 'VLC media player'),
+                             ('mozilla firefox', 'Firefox'), ('vs code', 'Visual Studio Code')]:
+            app = dict(self.app, name=label)
+            self.assertEqual(resolve_app(alias, [app]), app)
+            exact = dict(app, name=alias, aumid='Custom.App!App')
+            self.assertEqual(resolve_app(alias, [app, exact]), exact)
+            with self.assertRaisesRegex(RuntimeError, 'Multiple'):
+                resolve_app(alias, [app, dict(exact, name=label)])
+        web = dict(name='Google Chrome', kind='win32', executable=r'C:\Chrome.exe',
+                   arguments='--app-id=abc')
+        with self.assertRaisesRegex(RuntimeError, 'not found'):
+            resolve_app('chrome', [web])
+
+    def test_shared_frame_must_host_the_requested_application(self):
+        window = dict(self.window, className='ApplicationFrameWindow',
+                      processName='ApplicationFrameHost.exe')
+        lookup = {11: self.app['aumid'], 12: 'Other.App!App'}.get
+        self.assertTrue(window_matches(self.app, window, lookup, lambda h: {11} if h == 7 else set()))
+        for pids in [set(), {12}, {11, 12}, {99}]:
+            self.assertFalse(window_matches(self.app, window, lookup, lambda h: pids))
+        for invalid in [dict(window, isCloaked=True), dict(window, processName='other.exe')]:
+            self.assertFalse(window_matches(self.app, invalid, lookup, lambda h: {11}))
+
+    def test_explorer_shell_is_not_a_folder_window(self):
+        app = dict(kind='win32', executable=r'C:\Windows\explorer.exe')
+        window = dict(processPath=app['executable'])
+        self.assertFalse(window_matches(app, dict(window, className='Shell_TrayWnd')))
+        self.assertTrue(window_matches(app, dict(window, className='CabinetWClass')))
+
     def test_browser_window_with_same_title_is_not_native_app_evidence(self):
         self.assertFalse(window_matches(self.app, self.window, get_aumid=lambda pid: None))
         self.assertFalse(window_matches(self.app, self.window, get_aumid=lambda pid: 'Other.App!App'))

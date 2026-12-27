@@ -5,6 +5,8 @@ class DesktopAction {
 
   /// Runtime-only identity from the latest accessibility scan.
   final String? requiredFocusId;
+  /// Runtime-only guard. Never accept a stored or model-supplied window handle.
+  final int? requiredWindowHandle;
   final String type; // click, type, scroll, hotkey, drag, wait, done
   final int? targetIndex; // The numeric index matching the UIElement ID
   final String? targetStableId; // Stable UIA-derived ID when available
@@ -36,6 +38,7 @@ class DesktopAction {
     required this.type,
     this.swipePermit,
     this.requiredFocusId,
+    this.requiredWindowHandle,
     this.targetIndex,
     this.targetStableId,
     this.endTargetIndex,

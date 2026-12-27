@@ -936,7 +936,10 @@ class ConnectionProvider extends ChangeNotifier {
     final aiNotifier = getIt<AiProviderNotifier>();
     var surface = intent.surface;
     if (surface == null) {
-      await run.wait(aiNotifier.ensureOllamaRunning());
+      _sendPromptResponse(transactionId, 'in_progress', 'Determining where to run the task...');
+      if (!await run.wait(aiNotifier.ensureOllamaRunning())) {
+        throw StateError('Ollama is unavailable. Check the configured host and port.');
+      }
       final ai = await _aiForRun(aiNotifier, run);
       final response = await run.wait(
         ai.chat([
@@ -1011,7 +1014,9 @@ class ConnectionProvider extends ChangeNotifier {
       throw StateError('Browser extension could not be connected.');
     }
     run.check();
-    await run.wait(aiNotifier.ensureOllamaRunning());
+    if (!await run.wait(aiNotifier.ensureOllamaRunning())) {
+      throw StateError('Ollama is unavailable. Check the configured host and port.');
+    }
     await _handleBrowserPromptAgentic(
       prompt,
       transactionId,

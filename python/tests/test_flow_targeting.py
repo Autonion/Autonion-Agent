@@ -1,5 +1,7 @@
 """Flow target regressions using the production handlers without real input."""
 import ast
+import ctypes
+from ctypes import wintypes
 import os
 import sys
 from pathlib import Path
@@ -17,6 +19,7 @@ class FlowTargetTests(unittest.TestCase):
     def setUpClass(cls):
         tree = ast.parse((Path(__file__).parents[1] / 'desktop_agent.py').read_text(encoding='utf8'))
         names = {'handle_template_match', 'handle_execute_action', '_require_input_focus', '_safe_attr',
+                 '_type_notepad_text',
                  '_get_accessibility_tree', '_observe_flow_target'}
         cls.methods = compile(ast.Module([n for n in ast.walk(tree)
                               if isinstance(n, ast.FunctionDef) and n.name in names], []),
@@ -37,7 +40,10 @@ class FlowTargetTests(unittest.TestCase):
         self.keys = Mock()
         self.keys.position.return_value = (0,0)
         methods = {}
+        self.native = Mock(wraps=ctypes)
+        self.native.windll = Mock()
         exec(self.methods, dict(mss=Desktop, os=os, pyautogui=self.keys, auto=Mock(), sys=sys,
+                                ctypes=self.native, wintypes=wintypes,
                                 time=Mock(monotonic=lambda: 0), eprint=Mock()), methods)
         self.agent = type('Driver', (), methods)()
         self.agent.send_response = Mock()
@@ -165,6 +171,40 @@ class FlowTargetTests(unittest.TestCase):
         self.assertTrue(self.dispatch(replace=False))
         self.keys.hotkey.assert_not_called()
         self.agent._type_text.assert_called_once_with('ok')
+
+    def prepare_notepad(self):
+        self.agent.active_window_info['className'] = 'Notepad'
+        self.control.NativeWindowHandle = 456
+        self.agent._coerce_hwnd = int
+        self.agent._root_hwnd = Mock(return_value=123)
+        self.agent._get_window_class_name = Mock(return_value='RichEditD2DPT')
+        return self.native.windll.user32.SendMessageTimeoutW
+
+    def test_notepad_replaces_selection_in_one_undoable_edit(self):
+        send = self.prepare_notepad()
+        self.agent._type_notepad_text('A\n\U0001f680', 'chosen')
+        send.assert_called_once()
+        hwnd, message, undo, text, _, _, _ = send.call_args.args
+        self.assertEqual((hwnd.value, message, undo, text.value),
+                         (456, 0xC2, 1, 'A\r\n\U0001f680'))
+
+    def test_notepad_rejects_unrelated_child_window(self):
+        send = self.prepare_notepad()
+        self.agent._root_hwnd.return_value = 777
+        with self.assertRaises(RuntimeError):
+            self.agent._type_notepad_text('test', 'chosen')
+        send.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows input dispatch')
+    def test_notepad_timeout_and_focus_loss_never_retry_paste(self):
+        send = self.prepare_notepad()
+        send.return_value = 0
+        self.assertFalse(self.dispatch(replace=False))
+        send.assert_called_once()
+        self.agent._is_foreground_window.side_effect = [True, False]
+        self.assertFalse(self.dispatch(replace=False))
+        send.assert_called_once()
+        self.agent._type_text.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -31,6 +31,8 @@ class InputSimulationService {
       'type': action.type,
       if (action.requiredFocusId != null)
         'requiredFocusId': action.requiredFocusId,
+      if (action.requiredWindowHandle != null)
+        'requiredWindowHandle': action.requiredWindowHandle,
       if (action.swipePermit != null) 'swipePermit': action.swipePermit,
       'targetIndex': action.targetIndex,
       'targetStableId': action.targetStableId,

@@ -10,7 +10,11 @@ import 'package:autonion_cross_device/features/ai/services/ai_service.dart';
 import 'package:autonion_cross_device/features/desktop_automation/models/automation_tier.dart';
 import 'package:autonion_cross_device/features/desktop_automation/models/desktop_action.dart';
 import 'package:autonion_cross_device/features/desktop_automation/models/screen_state.dart';
+import 'package:autonion_cross_device/features/desktop_automation/ml/desktop_prompt_formatter.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/task_intent.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/editor_command.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/calculator_command.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/task_decomposer_service.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/agent_run.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/desktop_agent_service.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/accessibility_tree_service.dart';
@@ -115,6 +119,208 @@ class TestObservation extends AccessibilityTreeService {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test('calculator keys retain operand order and require display evidence', () {
+    final product = CalculatorCommand.parse(
+      'calculate 9 times 6 in calculator',
+    )!;
+    expect(product.keys, ['esc', '9', 'multiply', '6', 'enter']);
+    expect(product.matchesDisplay('Display is 96'), isFalse);
+    expect(product.matchesDisplay('Display is 54'), isTrue);
+    expect(product.matchesDisplay('Display is 54,2'), isFalse);
+    final sum = CalculatorCommand.parse('calculate 17 plus 25 in calculator')!;
+    expect(sum.keys, ['esc', '1', '7', 'add', '2', '5', 'enter']);
+    expect(sum.matchesDisplay('42'), isTrue);
+    expect(
+      CalculatorCommand.parse(
+        'compute 5-20 with the calculator',
+      )!.matchesDisplay('−15'),
+      isTrue,
+    );
+    expect(
+      CalculatorCommand.parse(
+        'what is 3 / 2 in calculator?',
+      )!.matchesDisplay('1.5'),
+      isTrue,
+    );
+    expect(CalculatorCommand.parse('calculate 5/0 in calculator'), isNull);
+    expect(
+      CalculatorCommand.parse('calculate 2+2 and type it in Notepad'),
+      isNull,
+    );
+    expect(CalculatorCommand.parse('calculate 1+2+3 in calculator'), isNull);
+  });
+  test(
+    'literal edits verify one insertion, a real line break and selection',
+    () {
+      final append = EditorCommand.parse(
+        'append the words silver moon on a new line in notepad',
+      )!;
+      expect(append.insertion('blue ocean'), '\r\nsilver moon');
+      expect(append.insertion('blue ocean\n'), 'silver moon');
+      expect(
+        append.verified('blue ocean', 'blue ocean\nsilver moon', 'none'),
+        isTrue,
+      );
+      expect(
+        append.verified('blue ocean', 'blue oceansilver moon', 'none'),
+        isFalse,
+      );
+      expect(
+        append.verified(
+          'blue ocean',
+          'blue ocean\nsilver moonsilver moon',
+          'none',
+        ),
+        isFalse,
+      );
+      final replace = EditorCommand.parse(
+        'replace the selected text with blue ocean in Notepad',
+      )!;
+      expect(replace.verified('old text', 'blue ocean', 'all'), isTrue);
+      expect(
+        replace.verified('old text', 'old textblue ocean', 'all'),
+        isFalse,
+      );
+      final select = EditorCommand.parse('select all text in Notepad')!;
+      expect(select.verified('abc', 'abc', 'partial'), isFalse);
+      expect(select.verified('abc', 'abc', 'all'), isTrue);
+      expect(
+        EditorCommand.parse('type a story about a moon in Notepad'),
+        isNull,
+      );
+      expect(EditorCommand.parse('type hello in Word'), isNull);
+      expect(
+        EditorCommand.parse('type "A and B"', afterNotepadLaunch: true)!.text,
+        'A and B',
+      );
+    },
+  );
+  test('polite launches, File Explorer and quoted text stay intact', () {
+    final parser = TaskDecomposerService();
+    for (final text in [
+      'please open Google Chrome',
+      'open Google Chrome please',
+    ]) {
+      expect(parser.decompose(text).single.description, text);
+      expect(TaskIntent.launchAppName(text), 'Google Chrome');
+    }
+    expect(TaskIntent.launchAppName('open file explorer'), 'file explorer');
+    expect(
+      TaskIntent.launchAppName('open file explorer and find my file'),
+      isNull,
+    );
+    expect(TaskIntent.launchAppName('open file report'), isNull);
+    const text = 'open notepad and type "click then press enter"';
+    expect(parser.decompose(text).map((s) => s.description), [
+      'open notepad',
+      'type "click then press enter"',
+    ]);
+    for (final goal in [
+      text,
+      'select all text in Notepad',
+      'calculate 17 plus 25 in Calculator',
+      'type blue ocean in notepad',
+    ]) {
+      expect(TaskIntent.resolve(goal).surface, TaskSurface.desktop);
+    }
+    expect(
+      TaskIntent.resolve('open the website in my browser').surface,
+      TaskSurface.browser,
+    );
+  });
+  test('selection evidence reaches the model without a second text copy', () {
+    final state = ScreenState.fromJson({
+      'elements': [
+        {'id': 'node_0', 'selection': 'all', 'isFocused': true},
+      ],
+    });
+    expect(state.elements.single.toPromptJson()['selection'], 'all');
+  });
+  test(
+    'a tab label cannot finish a typing step without entering text',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final ai = ScriptedAi([
+        '{"action":{"type":"done"}}',
+        '{"action":{"type":"type","text":"blue ocean"}}',
+        '{"action":{"type":"done"}}',
+        '{"achieved":true,"evidence":"Editor contains blue ocean"}',
+      ]);
+      final input = TestInput(bridge);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: TestObservation(bridge),
+        input: input,
+      );
+      await agent.runTask('type blue ocean in Notepad');
+      expect(agent.status, AgentStatus.complete);
+      expect(input.dispatched, 1);
+      expect(ai.requests[1].last.content, contains('No text was typed'));
+    },
+  );
+  test('large observations keep the goal, focused index and recent result', () {
+    final state = ScreenState.fromJson({
+      'elements': List.generate(
+        350,
+        (i) => {
+          'id': 'node_$i',
+          'name': 'Control $i',
+          'isFocused': i == 349,
+          'windowTitle': 'repeated window metadata' * 20,
+          'hierarchyPath': '0/1/2/3/4/5/6/7/8',
+        },
+      ),
+    });
+    final history = List.generate(
+      25,
+      (i) => <String, dynamic>{
+        'action': {
+          'type': 'click',
+          'targetIndex': i,
+          'targetHintValue': 'X' * 500,
+        },
+        'result': {'status': 'executed', 'nextObservationSignature': 'H' * 500},
+      },
+    );
+    const goal = 'calculate 17 plus 25 in calculator';
+    final prompt = DesktopPromptFormatter.buildUserPrompt(goal, state, history);
+    final body = jsonDecode(prompt);
+    expect(body['goal'], goal);
+    expect(body['omittedElements'], greaterThan(0));
+    expect(body['ui_elements'].first['index'], 349);
+    expect(body['history'].last['targetIndex'], 24);
+    expect(prompt.length, lessThan(14000));
+    expect(history.first['action']['targetHintValue'], isNotEmpty);
+  });
+  test(
+    'launch followed by typing verifies each stage and respects launch failure',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final ai = ScriptedAi([
+        '{"action":{"type":"type","text":"blue ocean"}}',
+        '{"action":{"type":"done"}}',
+        '{"achieved":true,"evidence":"The editor contains blue ocean"}',
+      ]);
+      final input = TestInput(bridge);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: TestObservation(bridge),
+        input: input,
+      );
+      await agent.runTask('open Notepad and type blue ocean');
+      expect(agent.status, AgentStatus.complete);
+      expect(input.opened, ['Notepad']);
+      expect(input.dispatched, 1);
+      expect(ai.requests.first.last.content, contains('type blue ocean'));
+      input.failLaunch = true;
+      await agent.runTask('open Notepad and type blue ocean');
+      expect(agent.status, AgentStatus.error);
+      expect(input.dispatched, 1);
+      expect(ai.calls, 3);
+    },
+  );
   test(
     'native launch and negated website remain desktop through corrections',
     () {

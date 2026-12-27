@@ -335,7 +335,12 @@ class DesktopAgent:
                     time.sleep(0.05)
                     if payload.get("requiredFocusId"):
                         self._require_input_focus(payload["requiredFocusId"])
-                self._type_text(text)
+                if (sys.platform == "win32" and payload.get("requiredFocusId")
+                        and str(self.active_window_info.get("className")).lower() == "notepad"
+                        and len(text) < 100):
+                    self._type_notepad_text(text, payload["requiredFocusId"])
+                else:
+                    self._type_text(text)
             elif action_type == "scroll":
                 action_result = self._scroll(payload)
             elif action_type in ("key_down", "key_up", "hotkey"):
@@ -351,6 +356,9 @@ class DesktopAgent:
                 held = []
                 try:
                     if action_type == "hotkey":
+                        expected = payload.get("requiredWindowHandle")
+                        if expected is not None and not self._is_foreground_window(expected):
+                            raise RuntimeError("The target window lost focus. Keyboard input stopped.")
                         if payload.get("requiredFocusId"):
                             self._require_input_focus(payload["requiredFocusId"])
                         pyautogui.hotkey(*keys)
@@ -1256,6 +1264,22 @@ class DesktopAgent:
         except Exception:
             return False
 
+    @staticmethod
+    def _selection_state(control):
+        # Report only range coverage, never the selected content.
+        try:
+            if control.IsPassword:
+                return None
+            pattern = control.GetTextPattern()
+            ranges = pattern.GetSelection()
+            if not ranges or not ranges[0].GetText(1):
+                return "none"
+            if len(ranges) == 1 and ranges[0].Compare(pattern.DocumentRange):
+                return "all"
+            return "partial"
+        except Exception:
+            return None
+
     def _get_accessibility_tree(self, payload=None):
         """Walk the UIA tree and return actionable elements safely.
 
@@ -1336,16 +1360,27 @@ class DesktopAgent:
 
                     name = self._truncate(self._safe_attr(control, "Name", ""))
                     value = ""
+                    focused = bool(self._safe_attr(control, "HasKeyboardFocus", False))
+                    password = self._safe_attr(control, "IsPassword", False)
                     # Plain documents, static text and focused buttons are not inputs.
                     editable = control_type == auto.ControlType.EditControl
                     try:
-                        value_pattern = control.GetValuePattern()
+                        value_pattern = None if password else control.GetValuePattern()
                         if value_pattern:
                             if is_focusable:
                                 editable = not value_pattern.IsReadOnly
                             value = self._truncate(value_pattern.Value)
                     except Exception:
                         pass
+                    # In a tabbed editor, titles are not evidence of the
+                    # active document's contents. RichEdit often exposes
+                    # TextPattern instead of ValuePattern.
+                    if focused and not password and not value and is_focusable:
+                        try:
+                            content = control.GetTextPattern().DocumentRange.GetText(101)
+                            value = self._truncate(content)
+                        except Exception:
+                            pass
 
                     if name or value or is_clickable or is_focusable or is_canvas_like:
                         is_clickable = is_clickable or is_canvas_like
@@ -1366,6 +1401,7 @@ class DesktopAgent:
 
                         self.node_cache[node_id] = control
                         self.node_cache[stable_id] = control
+                        selection = self._selection_state(control) if focused else None
 
                         elements.append({
                             "id": node_id,
@@ -1392,7 +1428,8 @@ class DesktopAgent:
                             "isKeyboardFocusable": is_focusable,
                             "isEditable": editable,
                             "isEnabled": bool(self._safe_attr(control, "IsEnabled", True)),
-                            "isFocused": bool(self._safe_attr(control, "HasKeyboardFocus", False)),
+                            "isFocused": focused,
+                            **({"selection": selection} if selection is not None else {}),
                             "isOffscreen": bool(self._safe_attr(control, "IsOffscreen", False)),
                             "value": value,
                         })
@@ -2039,6 +2076,29 @@ class DesktopAgent:
         digest = hashlib.sha256(Path(filepath).read_bytes()).hexdigest()
         eprint(f"Screenshot saved: {filepath}")
         return {"filepath": filepath, "verified": True, "sha256": digest}
+
+    def _type_notepad_text(self, text, focus_id):
+        # Replace just the selection in one undoable edit. This avoids races
+        # with clipboard sync and with queued Unicode key events in Notepad.
+        control = self.node_cache.get(focus_id)
+        hwnd = self._coerce_hwnd(self._safe_attr(control, "NativeWindowHandle", 0))
+        if not hwnd or self._root_hwnd(hwnd) != self.active_window_info.get("handle"):
+            raise RuntimeError("Could not confirm the focused Notepad editor window.")
+        kind = self._get_window_class_name(hwnd).lower()
+        if kind != "edit" and not kind.startswith("richedit"):
+            raise RuntimeError("The focused Notepad control is not a text editor.")
+        if "\x00" in text:
+            raise ValueError("A text edit cannot contain a null character.")
+        value = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+        self._require_input_focus(focus_id)
+        result = ctypes.c_size_t()
+        # EM_REPLACESEL, wParam=TRUE, SMTO_ABORTIFHUNG. A timeout leaves
+        # delivery uncertain, so never fall back to pasting a second time.
+        sent = ctypes.windll.user32.SendMessageTimeoutW(
+            wintypes.HWND(hwnd), 0x00C2, 1, ctypes.c_wchar_p(value),
+            0x0002, 1500, ctypes.byref(result))
+        if not sent:
+            raise RuntimeError("Notepad did not confirm the text edit.")
 
     def _type_text(self, text):
         if not text:
