@@ -17,7 +17,7 @@ OutputDir=Output
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64
-SetupIconFile=windows\runner\resources\app_icon.ico
+SetupIconFile=assets\icons\tray_icon.ico
 UninstallDisplayIcon={app}\autonion_cross_device.exe
 
 [Dirs]
