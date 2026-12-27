@@ -3,6 +3,7 @@ import 'dart:io';
 import '../../../core/services/logging_service.dart';
 import '../models/desktop_action.dart';
 import 'python_bridge_service.dart';
+import 'window_task.dart';
 
 class InputSimulationService {
   final LoggingService _log;
@@ -15,6 +16,17 @@ class InputSimulationService {
        _bridge = bridge;
 
   bool get supportsNotepad => Platform.isWindows;
+  bool get supportsWindowTasks => Platform.isWindows;
+
+  Future<Map<String, dynamic>> windowTask(WindowTask task) async {
+    final result = await _bridge.sendCommand(task.kind, task.arguments);
+    if (result is! Map<String, dynamic> || result['verified'] != true) {
+      throw PythonBridgeException(
+        'The requested window change could not be verified.',
+      );
+    }
+    return result;
+  }
 
   Future<Map<String, dynamic>> notepadDocument([
     Map<String, dynamic>? edit,

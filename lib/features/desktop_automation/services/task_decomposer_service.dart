@@ -28,7 +28,7 @@ class TaskDecomposerService {
   static const _conjunctionPatterns = [
     r'\s+and\s+then\s+',
     r'\s+and\s+after\s+that\s+',
-    r'\s+and\s+(?=(?:type|write|press|select|click|launch|open|start|draw|take|capture|scroll|calculate|replace|change|append|switch|move)\b)',
+    r'\s+and\s+(?!(?:type|write) (?:only )?the time\b)(?=(?:type|write|press|select|click|launch|open|start|draw|take|capture|scroll|calculate|replace|change|append|switch|move)\b)',
     r'\s+after\s+that\s+',
     r'\s+then\s+',
     r'\s+next\s+',
@@ -40,7 +40,7 @@ class TaskDecomposerService {
   ];
 
   static const _actionVerbs = {
-    'open', 'launch', 'start', 'run', 'calculate',
+    'open', 'launch', 'start', 'run', 'calculate', 'compute', 'evaluate', 'translate',
     'create', 'make', 'compose',
     'search', 'find', 'look', 'check',
     'go', 'navigate', 'switch',
@@ -216,6 +216,7 @@ class TaskDecomposerService {
   }
 
   bool _hasActionVerb(String text) {
+    if (RegExp(r'\bwork\s+out\b', caseSensitive: false).hasMatch(text)) return true;
     return text.toLowerCase().split(RegExp(r'\s+')).any((word) =>
       _actionVerbs.contains(word.replaceAll(RegExp(r'[,\.!?]$'), '')),
     );

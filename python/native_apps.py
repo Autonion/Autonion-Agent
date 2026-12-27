@@ -209,6 +209,11 @@ def open_verified_app(name, apps, windows, activate, describe, is_foreground,
             observed = describe(hwnd) or {}
             if (matches(app, observed) and observed.get('isVisible')
                     and not observed.get('isMinimized') and is_foreground(hwnd)):
+                # A launch splash or another window can steal focus while
+                # the app is loading. Require a second settled observation.
+                sleep(0.15)
+                if not is_foreground(hwnd):
+                    continue
                 return {'status': 'verified', 'appName': app['name'],
                         'identity': native_identity(app), 'window': observed}
         return None
@@ -216,16 +221,14 @@ def open_verified_app(name, apps, windows, activate, describe, is_foreground,
     existing = focus_matching_window()
     if existing:
         return existing
-    if found_window:
-        existing = focus_matching_window()
-        if existing:
-            return existing
-        raise RuntimeError(f'Found "{name}", but its native foreground window could not be verified.')
-    launch(app)
+    launched = not found_window
+    if launched:
+        launch(app)
     deadline = clock() + timeout
     while clock() < deadline:
         result = focus_matching_window()
         if result:
             return result
         sleep(min(0.2, max(0, deadline - clock())))
-    raise RuntimeError(f'Launched "{name}", but its native foreground window could not be verified.')
+    verb = 'Launched' if launched else 'Found'
+    raise RuntimeError(f'{verb} "{name}", but its native foreground window could not be verified.')

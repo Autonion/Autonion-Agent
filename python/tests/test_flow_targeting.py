@@ -19,7 +19,7 @@ class FlowTargetTests(unittest.TestCase):
     def setUpClass(cls):
         tree = ast.parse((Path(__file__).parents[1] / 'desktop_agent.py').read_text(encoding='utf8'))
         names = {'handle_template_match', 'handle_execute_action', '_require_input_focus', '_safe_attr',
-                 '_type_notepad_text',
+                 '_type_notepad_text', '_prepare_mouse_action_window',
                  '_get_accessibility_tree', '_observe_flow_target'}
         cls.methods = compile(ast.Module([n for n in ast.walk(tree)
                               if isinstance(n, ast.FunctionDef) and n.name in names], []),
@@ -53,6 +53,14 @@ class FlowTargetTests(unittest.TestCase):
         self.control = SimpleNamespace(HasKeyboardFocus=True, IsEnabled=True, IsOffscreen=False)
         self.agent.node_cache = {'chosen': self.control}
         self.agent.active_window_info = {'handle': 123}
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows window activation')
+    def test_mouse_action_does_not_pin_target_over_following_app(self):
+        self.agent._action_window_handle = Mock(return_value=42)
+        self.agent._activate_window = Mock(return_value=True)
+        self.agent._prepare_mouse_action_window({})
+        self.agent._activate_window.assert_called_once_with(
+            42, restore_if_minimized=True, persist_topmost=False)
 
     def match(self, x=190, y=70, region=None):
         with tempfile.TemporaryDirectory() as tmp:

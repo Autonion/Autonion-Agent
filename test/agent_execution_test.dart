@@ -171,6 +171,30 @@ class CalculatorObservation extends TestObservation {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+    'invalid model drafts are rejected before dispatch, including retries',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final input = RecordingDocument(bridge);
+      final ai = ScriptedAi([
+        '{"sentence":"Two words"}',
+        '{"sentence":"One TWO three"}',
+        '{"sentence":"one three four"}',
+      ]);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: TestObservation(bridge),
+        input: input,
+      );
+      await agent.runTask(
+        'in notepad write exactly three words but exclude the term two',
+      );
+      expect(agent.status, AgentStatus.complete, reason: agent.lastError);
+      expect(ai.calls, 3);
+      expect(input.insertions, ['one three four']);
+    },
+  );
   setUp(() => SharedPreferences.setMockInitialValues({}));
   test('only a verified value carries over, and only in its own task', () async {
     final bridge = PythonBridgeService(log: LoggingService());

@@ -100,7 +100,7 @@ class TaskIntent {
   static bool _isDesktopOperation(String lower) {
     if (CalculatorCommand.parse(lower) != null) return true;
     if (RegExp(
-      r'^(?:please\s+)?(?:in|using|with)\s+(?:the\s+)?(?:windows\s+)?(?:notepad|calculator)\b',
+      r'^(?:please\s+)?(?:in|using|with)\s+(?:the\s+)?(?:windows\s+)?(?:notepad|calculator|paint|file explorer|clock)\b',
     ).hasMatch(lower))
       return true;
     // Avoid asking a model to classify explicit desktop interactions.

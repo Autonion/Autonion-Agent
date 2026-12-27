@@ -162,6 +162,18 @@ class DesktopAgent:
                     self.send_response(cmd_id, success=True, data=self._observe_flow_target())
                 elif action == "get_screen_state":
                     self.handle_get_screen_state(command)
+                elif action == "explorer_location":
+                    from window_tasks import explorer_location
+                    self.send_response(cmd_id, success=True, data=explorer_location(
+                        self, auto, pyautogui, command.get("payload") or {}))
+                elif action == "select_files":
+                    from window_tasks import select_files
+                    self.send_response(cmd_id, success=True, data=select_files(
+                        self, command.get("payload") or {}))
+                elif action == "paint_rectangle":
+                    from window_tasks import paint_rectangle
+                    self.send_response(cmd_id, success=True, data=paint_rectangle(
+                        self, auto, pyautogui, command.get("payload") or {}))
                 elif action == "notepad_document":
                     from notepad_editor import notepad_request
                     self.send_response(cmd_id, success=True, data=notepad_request(
@@ -281,6 +293,9 @@ class DesktopAgent:
         name = str(command.get("payload", {}).get("appName") or "").strip()
         if not name:
             raise ValueError("open_app requires appName")
+        # Windows may give a newly launched app focus before we activate it.
+        # Release any earlier automation pin even on that fast path.
+        self._release_automation_topmost()
         # Refresh per request so an installation/removal cannot leave stale identities.
         apps = discover_windows_apps()
         result = open_verified_app(
@@ -2130,7 +2145,8 @@ class DesktopAgent:
         hwnd = self._action_window_handle(payload, end=end)
         if not hwnd:
             return
-        activated = self._activate_window(hwnd, restore_if_minimized=True)
+        # Clicking a control must not pin the app over the next task.
+        activated = self._activate_window(hwnd, restore_if_minimized=True, persist_topmost=False)
         if activated:
             time.sleep(0.08)
         else:

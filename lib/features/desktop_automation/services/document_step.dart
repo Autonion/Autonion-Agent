@@ -1,4 +1,5 @@
 import 'editor_command.dart';
+import 'text_constraints.dart';
 
 /// One operation on a verified, short Notepad document. Offsets use LF
 /// newlines and UTF-16, like Dart strings and the Windows worker.
@@ -66,6 +67,8 @@ class DocumentStep {
       return null;
     body = body.replaceFirst(prefix, '').replaceFirst(suffix, '').trim();
     final lower = body.toLowerCase().replaceFirst(RegExp(r'[.!]$'), '');
+    final time = TextConstraints.clockTime(lower);
+    if (time != null) return DocumentStep('insert', time);
     if (RegExp(
       r'^(?:type|write|enter|put|insert)\s+(?:(?:only|just)\s+)?(?:the\s+)?(?:answer|result|calculated value|total|it)(?:\s+(?:as (?:digits|a number)|only|in digits))?$',
     ).hasMatch(lower)) {
@@ -124,14 +127,16 @@ class DocumentStep {
     // Keep existing-document transforms and mixed non-writing instructions in
     // the general loop. The content model only receives a composition request.
     if (RegExp(
-          r'^(?:write|compose|put|list|type|generate|enter|draft)\s+',
+          r'^(?:write|compose|put|list|type|generate|enter|draft|translate)\s+',
         ).hasMatch(lower) &&
         !RegExp(
           r'\b(?:then|save|send|select|copy|paste|press|click|open|switch|replace|current document|above|selected|existing|previous|clipboard)\b',
         ).hasMatch(lower) &&
         !RegExp(
           r'\b(?:in|into|using|with) (?:the )?(?:calculator|paint|wordpad|word|excel|browser|chrome)\b',
-        ).hasMatch(lower)) {
+        ).hasMatch(
+          lower.replaceAll(RegExp(r'\bwithout using the word\b'), ''),
+        )) {
       return DocumentStep('compose', body);
     }
     return null;
@@ -223,11 +228,37 @@ class DocumentStep {
             throw StateError('No unique word at the requested position.');
           return DocumentEdit(text, words[i].start, words[i].end, value);
         }
+        final occurrence = RegExp(
+          r'^(first|second|third|fourth|fifth|last) (?:occurrence of )?(.+)$',
+          caseSensitive: false,
+        ).firstMatch(target!);
+        final needle = occurrence == null ? target! : unquote(occurrence[2]!);
         final matches = RegExp(
-          r'(?<![\p{L}\p{N}])' + RegExp.escape(target!) + r'(?![\p{L}\p{N}])',
+          r'(?<![\p{L}\p{N}])' + RegExp.escape(needle) + r'(?![\p{L}\p{N}])',
           caseSensitive: false,
           unicode: true,
         ).allMatches(text).toList();
+        if (occurrence != null) {
+          final ordinal = occurrence[1]!.toLowerCase();
+          final index = ordinal == 'last'
+              ? matches.length - 1
+              : const [
+                  'first',
+                  'second',
+                  'third',
+                  'fourth',
+                  'fifth',
+                ].indexOf(ordinal);
+          if (needle.isEmpty || index < 0 || index >= matches.length) {
+            throw StateError('No such occurrence in the document.');
+          }
+          return DocumentEdit(
+            text,
+            matches[index].start,
+            matches[index].end,
+            value,
+          );
+        }
         if (matches.length != 1)
           throw StateError('The requested text must match exactly once.');
         return DocumentEdit(

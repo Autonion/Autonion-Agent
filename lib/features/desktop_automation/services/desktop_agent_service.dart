@@ -16,6 +16,8 @@ import 'task_decomposer_service.dart';
 import 'task_intent.dart';
 import 'completion_verifier.dart';
 import 'document_step.dart';
+import 'text_constraints.dart';
+import 'window_task.dart';
 import 'calculator_command.dart';
 import 'agent_run.dart';
 
@@ -50,6 +52,8 @@ class DesktopAgentService {
   final List<Map<String, dynamic>> _history = [];
   String? _verifiedAnswer;
   bool _notepadContext = false;
+  int? _calculatorWindow;
+  int? _explorerWindow;
   int? _editorWindow;
   Map<String, dynamic>? _lastDocument;
   bool _stopRequested = false;
@@ -110,6 +114,8 @@ class DesktopAgentService {
     }
     _history.clear();
     _verifiedAnswer = null;
+    _calculatorWindow = null;
+    _explorerWindow = null;
     _notepadContext = false;
     _editorWindow = null;
     _lastDocument = null;
@@ -250,6 +256,9 @@ class DesktopAgentService {
       final result = await _run!.wait(_input.openApp(appName));
       _run!.check();
       _notepadContext = appName.toLowerCase() == 'notepad';
+      _calculatorWindow = appName.toLowerCase() == 'calculator'
+          ? result['window']['hwnd'] as int
+          : null;
       _editorWindow = _notepadContext ? result['window']['hwnd'] as int : null;
       _lastDocument = null;
       _history.add({
@@ -311,34 +320,86 @@ class DesktopAgentService {
   }
 
   Future<String> _compose(String goal) async {
-    final data = await _interpret(
-      'Produce the requested plain text for a document. Return JSON with a lines array of strings, '
-      'one element per line. Follow the requested spelling, order, case and exclusions. '
-      'Resolve facts, sorting and transformations before answering. Include only the requested content. '
-      'Do not include commentary, a heading, numbering, bullets, quotes or markup unless requested. '
-      'Use one line unless multiple lines are requested or necessary. Do not issue computer actions.',
-      goal,
-      {
-        'lines': {
-          'type': 'array',
-          'items': {'type': 'string'},
-        },
+    final limits = TextConstraints.parse(goal);
+    final count = limits.count;
+    final asWords =
+        count != null &&
+        count > 0 &&
+        count <= 64 &&
+        !RegExp(
+          r'\b(?:lines?|paragraphs?)\b',
+          caseSensitive: false,
+        ).hasMatch(goal);
+    const lineSchema = {
+      'lines': {
+        'type': 'array',
+        'items': {'type': 'string'},
       },
-    );
-    final lines = data['lines'];
-    if (lines is! List || lines.any((s) => s is! String))
-      throw StateError('Invalid text response.');
-    final value = DocumentStep.formatContent(goal, lines.cast<String>());
-    if (value.trim().isEmpty || value.contains('\x00') || value.length > 4096) {
-      throw StateError(
-        'The requested text could not be prepared as a short edit.',
+    };
+    final translate = RegExp(
+      r'^(?:translate\b|write\b.*\btranslations?\b)',
+      caseSensitive: false,
+    ).hasMatch(goal);
+    String? issue;
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final data = await _interpret(
+        asWords
+            ? 'Write a clear, grammatical sentence of exactly $count words. Describe the requested subject accurately and concretely. Follow every exclusion and use only the requested content. Do not issue computer actions.'
+            : 'Produce the requested plain text for a document. Return JSON with a lines array of strings, one element per line. '
+                  'Follow the requested spelling, order, case and exclusions. '
+                  'Resolve facts, sorting and transformations before answering. Include only the requested content. '
+                  'Do not include commentary, a heading, numbering, bullets, quotes or markup unless requested. '
+                  'Use one line unless multiple lines are requested or necessary. Do not issue computer actions.',
+        issue == null ? goal : '$goal\nTry again. $issue',
+        asWords
+            ? {
+                'sentence': {
+                  'type': 'string',
+                  'pattern': r'^\S+( \S+){' + (count - 1).toString() + r'}$',
+                },
+              }
+            : lineSchema,
       );
+      final lines = asWords ? [data['sentence']] : data['lines'];
+      if (lines is! List || lines.any((s) => s is! String))
+        throw StateError('Invalid text response.');
+      var content = lines.cast<String>();
+      if (translate && !asWords) {
+        final reviewed = await _interpret(
+          'You are a professional translator. Check this draft against each original phrase. Correct any mistranslation or literal calque, preserving meaning and common usage, including the distinction between a greeting and a farewell. Return only the corrected translations in a JSON lines array, in order. Never issue actions.',
+          '$goal\nDraft: ' + jsonEncode(content),
+          lineSchema,
+        );
+        final corrected = reviewed['lines'];
+        if (corrected is! List ||
+            corrected.isEmpty ||
+            corrected.any((s) => s is! String || s.trim().isEmpty)) {
+          throw StateError('The translation could not be checked.');
+        }
+        content = corrected.cast<String>();
+      }
+      final value = DocumentStep.formatContent(goal, content);
+      issue = limits.violation(value);
+      if (issue != null) continue;
+      if (value.trim().isEmpty ||
+          value.contains('\x00') ||
+          value.length > 4096) {
+        throw StateError(
+          'The requested text could not be prepared as a short edit.',
+        );
+      }
+      return value;
     }
-    return value;
+    throw StateError('No text inserted. $issue');
   }
 
   Future<CalculatorCommand?> _calculatorStep(String goal) async {
-    final literal = CalculatorCommand.parse(goal);
+    final literal =
+        CalculatorCommand.parse(goal) ??
+        CalculatorCommand.quantity(
+          goal,
+          inCalculator: _calculatorWindow != null,
+        );
     if (literal != null) return literal;
     final lower = goal.toLowerCase();
     if (!RegExp(r'\bcalculator\b').hasMatch(lower) ||
@@ -453,13 +514,17 @@ class DesktopAgentService {
   }
 
   Future<void> _calculate(
-    CalculatorCommand command,
-    void Function(String)? onProgress,
-  ) async {
-    await _tryLaunch('open Calculator', onProgress);
-    if (_status != AgentStatus.complete) return;
-    _status = AgentStatus.running;
-    final handle = _history.last['result']['window']['hwnd'] as int;
+    CalculatorCommand? command,
+    void Function(String)? onProgress, {
+    String? mode,
+  }) async {
+    if (_calculatorWindow == null) {
+      await _tryLaunch('open Calculator', onProgress);
+      if (_status != AgentStatus.complete) return;
+      _status = AgentStatus.running;
+    }
+    final handle = _calculatorWindow!;
+    bool modeVerified = false;
     Future<String?> display() async {
       _run!.check();
       final state = await _run!.wait(
@@ -469,6 +534,15 @@ class DesktopAgentService {
           state.activeWindowSource != 'foreground' ||
           state.activeWindowIsSystemSurface)
         return null;
+      if (mode != null) {
+        modeVerified = state.elements.any(
+          (e) =>
+              !e.isOffscreen &&
+              (e.name.toLowerCase() == mode ||
+                  e.name.toLowerCase() == '$mode calculator' ||
+                  (mode == 'scientific' && e.automationId == 'trigButton')),
+        );
+      }
       final output = state.elements
           .where(
             (e) =>
@@ -487,12 +561,17 @@ class DesktopAgentService {
         'The Calculator display is unavailable. Check the selected mode.',
       );
     }
-    onProgress?.call('Entering the calculation and checking the display...');
-    for (final key in command.keys) {
+    onProgress?.call(
+      mode == null
+          ? 'Entering the calculation and checking the display...'
+          : 'Selecting and verifying $mode mode...',
+    );
+    for (final key
+        in command?.keys ?? [mode == 'scientific' ? 'alt+2' : 'alt+1']) {
       _run!.check();
       final action = DesktopAction(
         type: 'hotkey',
-        keys: [key],
+        keys: key.split('+'),
         requiredWindowHandle: handle,
       );
       final result = await _run!.wait(_input.execute(action));
@@ -505,7 +584,13 @@ class DesktopAgentService {
     for (var i = 0; i < 3; i++) {
       await _run!.wait(Future<void>.delayed(const Duration(milliseconds: 200)));
       final value = await display();
-      if (value != null && command.matchesDisplay(value)) {
+      if (value != null && command == null && modeVerified) {
+        _history.last['result']['verified'] = true;
+        _verifiedAnswer = null;
+        _status = AgentStatus.complete;
+        return;
+      }
+      if (value != null && command != null && command.matchesDisplay(value)) {
         _verifiedAnswer = command.expected.toString().replaceFirst(
           RegExp(r'\.0$'),
           '',
@@ -522,7 +607,11 @@ class DesktopAgentService {
         return;
       }
     }
-    throw StateError('Calculator did not display the expected result.');
+    throw StateError(
+      mode == null
+          ? 'Calculator did not display the expected result.'
+          : 'Calculator did not confirm $mode mode.',
+    );
   }
 
   /// The core screen interaction loop for a single goal/sub-goal.
@@ -554,6 +643,68 @@ class DesktopAgentService {
         : tier;
 
     try {
+      var native = WindowTask.parse(goal);
+      if (_explorerWindow != null &&
+          RegExp(
+            r'^(?:select|focus) (?:the )?address bar[.!]?$',
+            caseSensitive: false,
+          ).hasMatch(goal) &&
+          completedSubGoals?.lastOrNull != null &&
+          WindowTask.parse(completedSubGoals!.last.description)?.kind ==
+              'explorer_location') {
+        native = WindowTask('explorer_location', {
+          'operation': 'address',
+          'window': _explorerWindow,
+        });
+      }
+      if (native != null && _input.supportsWindowTasks) {
+        if (native.arguments['clue'] case final String clue) {
+          final data = await _interpret(
+            'Identify the entity described by the clue. Give only its common name in the name field. '
+            'Do not include a file extension, path or actions. Return an empty name if ambiguous.',
+            clue,
+            {
+              'name': {'type': 'string'},
+            },
+          );
+          final name = data['name'];
+          if (name is! String ||
+              !RegExp(
+                r"^[\p{L}\p{N}][\p{L}\p{N} '-]{0,79}$",
+                unicode: true,
+              ).hasMatch(name.trim())) {
+            throw StateError(
+              'Could not resolve a single file name from the clue.',
+            );
+          }
+          native = WindowTask('select_files', {
+            'stem': name.trim(),
+            'count': 1,
+          });
+        }
+        _run!.check();
+        onProgress?.call(switch (native.kind) {
+          'select_files' => 'Checking file names and selection...',
+          'explorer_location' => 'Checking Explorer location and focus...',
+          _ => 'Checking the Paint canvas and drawing the rectangle...',
+        });
+        final result = await _run!.wait(_input.windowTask(native));
+        _explorerWindow = native.kind == 'explorer_location'
+            ? result['window'] as int
+            : null;
+        _history.add({
+          'step': _history.length + 1,
+          'action': {'type': native.kind, ...native.arguments},
+          'result': {...result, 'replayable': false},
+        });
+        _status = AgentStatus.complete;
+        return;
+      }
+      final mode = CalculatorCommand.requestedMode(goal);
+      if (mode != null) {
+        await _calculate(null, onProgress, mode: mode);
+        return;
+      }
       final calculation = await _calculatorStep(goal);
       if (calculation != null) {
         await _calculate(calculation, onProgress);
