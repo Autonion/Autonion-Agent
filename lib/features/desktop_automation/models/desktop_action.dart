@@ -1,5 +1,12 @@
 /// Represents an intended action returned by the LLM.
 class DesktopAction {
+  // Runtime-only cancellation token. Never load this from saved actions.
+  final String? swipePermit;
+
+  /// Runtime-only identity from the latest accessibility scan.
+  final String? requiredFocusId;
+  /// Runtime-only guard. Never accept a stored or model-supplied window handle.
+  final int? requiredWindowHandle;
   final String type; // click, type, scroll, hotkey, drag, wait, done
   final int? targetIndex; // The numeric index matching the UIElement ID
   final String? targetStableId; // Stable UIA-derived ID when available
@@ -16,14 +23,22 @@ class DesktopAction {
   final String? appPath; // Shortcut/executable path for launch actions
   final String? direction; // up/down for scroll
   final int? amount; // Scroll amount or wheel clicks
+  final double?
+  scrollDistancePx; // Approximate native screen travel; excludes wheel mode.
+  /// Window/panel identity and relative point captured by the scroll picker.
+  final Map<String, dynamic>? scrollTarget;
   final List<String>? keys; // Array of keys for hotkey
   final int? durationMs; // Duration for drag/move-like actions
   final String? button; // left/right/middle
   final String? coordinateSpace; // screen or screenshot
-  final bool replace; // If true, select-all before typing to replace existing text
+  final bool
+  replace; // If true, select-all before typing to replace existing text
 
   const DesktopAction({
     required this.type,
+    this.swipePermit,
+    this.requiredFocusId,
+    this.requiredWindowHandle,
     this.targetIndex,
     this.targetStableId,
     this.endTargetIndex,
@@ -38,6 +53,8 @@ class DesktopAction {
     this.appPath,
     this.direction,
     this.amount,
+    this.scrollDistancePx,
+    this.scrollTarget,
     this.keys,
     this.durationMs,
     this.button,
@@ -63,6 +80,10 @@ class DesktopAction {
       appPath: json['appPath'] as String?,
       direction: json['direction'] as String?,
       amount: json['amount'] as int?,
+      scrollDistancePx: _asDouble(json['scrollDistancePx']),
+      scrollTarget: json['scrollTarget'] is Map
+          ? Map<String, dynamic>.from(json['scrollTarget'] as Map)
+          : null,
       keys: (json['keys'] as List?)?.cast<String>(),
       durationMs: json['durationMs'] as int?,
       button: json['button'] as String?,
@@ -87,6 +108,8 @@ class DesktopAction {
     'appPath': appPath,
     'direction': direction,
     'amount': amount,
+    if (scrollDistancePx != null) 'scrollDistancePx': scrollDistancePx,
+    if (scrollTarget != null) 'scrollTarget': scrollTarget,
     'keys': keys,
     'durationMs': durationMs,
     'button': button,

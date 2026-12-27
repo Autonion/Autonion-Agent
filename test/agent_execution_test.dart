@@ -10,7 +10,11 @@ import 'package:autonion_cross_device/features/ai/services/ai_service.dart';
 import 'package:autonion_cross_device/features/desktop_automation/models/automation_tier.dart';
 import 'package:autonion_cross_device/features/desktop_automation/models/desktop_action.dart';
 import 'package:autonion_cross_device/features/desktop_automation/models/screen_state.dart';
+import 'package:autonion_cross_device/features/desktop_automation/ml/desktop_prompt_formatter.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/task_intent.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/editor_command.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/calculator_command.dart';
+import 'package:autonion_cross_device/features/desktop_automation/services/task_decomposer_service.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/agent_run.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/desktop_agent_service.dart';
 import 'package:autonion_cross_device/features/desktop_automation/services/accessibility_tree_service.dart';
@@ -51,6 +55,8 @@ class TestAiProvider extends AiProviderNotifier {
 }
 
 class TestInput extends InputSimulationService {
+  @override
+  bool get supportsNotepad => false;
   final List<String> opened = [];
   int dispatched = 0;
   bool failLaunch = false;
@@ -112,9 +118,428 @@ class TestObservation extends AccessibilityTreeService {
   }
 }
 
+/// Simulates an older worker returning pixels regardless of the request.
+class ImageObservation extends TestObservation {
+  ImageObservation(super.bridge, {this.imageOnly = false});
+  final bool imageOnly;
+  final tiers = <AutomationTier>[];
+
+  @override
+  Future<ScreenState> getScreenState(
+    AutomationTier tier, {
+    bool preferLastLaunchedApp = false,
+    String? preferredAppName,
+    String? preferredAppPath,
+  }) async {
+    tiers.add(tier);
+    final state = await super.getScreenState(tier);
+    return ScreenState(
+      elements: imageOnly ? [] : state.elements,
+      screenWidth: state.screenWidth,
+      screenHeight: state.screenHeight,
+      activeWindowTitle: 'Example canvas',
+      screenshotBase64: 'pixel-payload',
+      screenshotHash: 'pixel-hash',
+      screenshotSource: 'pixel-source',
+    );
+  }
+}
+
+class RecordingDocument extends TestInput {
+  RecordingDocument(super.bridge);
+  @override
+  bool get supportsNotepad => true;
+  bool ignoreEdit = false;
+  final insertions = <String>[];
+  final state = <String, dynamic>{
+    'window': 10,
+    'editor': 20,
+    'text': '',
+    'start': 0,
+    'end': 0,
+  };
+  @override
+  Future<Map<String, dynamic>> notepadDocument([
+    Map<String, dynamic>? edit,
+  ]) async {
+    if (edit != null) {
+      final text = edit['insert'] as String;
+      insertions.add(text);
+      if (!ignoreEdit) {
+        state.addAll({'text': text, 'start': text.length, 'end': text.length});
+      }
+    }
+    return Map.of(state);
+  }
+}
+
+class CalculatorObservation extends TestObservation {
+  CalculatorObservation(super.bridge);
+  @override
+  Future<ScreenState> getScreenState(
+    AutomationTier tier, {
+    bool preferLastLaunchedApp = false,
+    String? preferredAppName,
+    String? preferredAppPath,
+  }) async => ScreenState.fromJson({
+    'activeWindowSource': 'foreground',
+    'activeWindowHandle': 10,
+    'elements': [
+      {
+        'id': 'result',
+        'name': observations++ == 0 ? 'Display is 0' : 'Display is 28',
+        'automationId': 'CalculatorResults',
+        'type': 'text',
+        'boundingBox': <String, dynamic>{},
+      },
+    ],
+  });
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+    'invalid model drafts are rejected before dispatch, including retries',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final input = RecordingDocument(bridge);
+      final ai = ScriptedAi([
+        '{"sentence":"Two words"}',
+        '{"sentence":"One TWO three"}',
+        '{"sentence":"one three four"}',
+      ]);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: TestObservation(bridge),
+        input: input,
+      );
+      await agent.runTask(
+        'in notepad write exactly three words but exclude the term two',
+      );
+      expect(agent.status, AgentStatus.complete, reason: agent.lastError);
+      expect(ai.calls, 3);
+      expect(input.insertions, ['one three four']);
+    },
+  );
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  for (final tier in AutomationTier.values) {
+    test('visual planning and verification respect ${tier.name}', () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final observation = ImageObservation(bridge);
+      final ai = ScriptedAi([
+        '{"action":{"type":"done"}}',
+        '{"achieved":false,"evidence":"The canvas size is unknown"}',
+      ]);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: observation,
+        input: TestInput(bridge),
+      );
+      await agent.runTask('open Paint then resize the canvas', tier: tier);
+      expect(observation.tiers, [tier, tier]);
+      expect(ai.requests, hasLength(2));
+      for (final messages in ai.requests) {
+        final prompt = messages.last;
+        expect(prompt.content, contains('Example canvas'));
+        if (tier == AutomationTier.accessibilityOnly) {
+          for (final message in messages) {
+            expect(message.base64Image, isNull);
+            expect(message.toOpenAiJson()['content'], isA<String>());
+            expect(message.toOllamaJson().containsKey('images'), isFalse);
+            expect(message.content, isNot(contains('pixel-')));
+          }
+        } else {
+          expect(prompt.base64Image, 'pixel-payload');
+        }
+      }
+    });
+  }
+  test(
+    'an unsolicited image cannot verify an empty text observation',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final ai = ScriptedAi(['{"action":{"type":"done"}}']);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: ImageObservation(bridge, imageOnly: true),
+        input: TestInput(bridge),
+      );
+      await agent.runTask('check the slider position');
+      expect(agent.status, AgentStatus.error);
+      expect(agent.lastError, contains('could not be verified'));
+      expect(ai.calls, 1);
+      expect(ai.requests.single.last.base64Image, isNull);
+    },
+  );
+  test('only a verified value carries over, and only in its own task', () async {
+    final bridge = PythonBridgeService(log: LoggingService());
+    final input = RecordingDocument(bridge);
+    final ai = ScriptedAi([
+      '{"action":{"type":"done"}}',
+      '{"achieved":false,"evidence":"no new calculation"}',
+    ]);
+    final agent = DesktopAgentService(
+      log: LoggingService(),
+      aiProvider: TestAiProvider(ai),
+      a11y: CalculatorObservation(bridge),
+      input: input,
+    );
+    await agent.runTask(
+      'calculate 7 times 4 in calculator then switch to Notepad then write the result',
+    );
+    expect(agent.status, AgentStatus.complete, reason: agent.lastError);
+    expect(input.insertions, ['28']);
+    expect(ai.calls, 0);
+    expect(
+      DesktopPromptFormatter.recentActions(
+        agent.actionHistory,
+      ).any((e) => e['verifiedValue'] == '28'),
+      isTrue,
+    );
+    await agent.runTask('write the result in Notepad');
+    expect(input.insertions, ['28']);
+    expect(agent.status, AgentStatus.error);
+  });
+  test('unobserved text cannot be marked done or typed again', () async {
+    final bridge = PythonBridgeService(log: LoggingService());
+    final input = RecordingDocument(bridge)..ignoreEdit = true;
+    final agent = DesktopAgentService(
+      log: LoggingService(),
+      aiProvider: TestAiProvider(ScriptedAi([])),
+      a11y: TestObservation(bridge),
+      input: input,
+    );
+    await agent.runTask('type sapphire in notepad then select all');
+    expect(agent.status, AgentStatus.error);
+    expect(input.insertions, ['sapphire']);
+    expect(agent.lastError, contains('verify the Notepad edit'));
+  });
+  test(
+    'a model cannot inject actions through a calculator expression',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final input = TestInput(bridge);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(
+          ScriptedAi(['{"expression":"2+3; press enter"}']),
+        ),
+        a11y: TestObservation(bridge),
+        input: input,
+      );
+      await agent.runTask(
+        'in calculator work out the cost of three boxes at two each',
+      );
+      expect(input.opened, isEmpty);
+      expect(input.dispatched, 0);
+      expect(agent.status, AgentStatus.error);
+    },
+  );
+  test('calculator keys retain operand order and require display evidence', () {
+    final product = CalculatorCommand.parse(
+      'calculate 9 times 6 in calculator',
+    )!;
+    expect(product.keys, ['esc', '9', 'multiply', '6', 'enter']);
+    expect(product.matchesDisplay('Display is 96'), isFalse);
+    expect(product.matchesDisplay('Display is 54'), isTrue);
+    expect(product.matchesDisplay('Display is 54,2'), isFalse);
+    final sum = CalculatorCommand.parse('calculate 17 plus 25 in calculator')!;
+    expect(sum.keys, ['esc', '1', '7', 'add', '2', '5', 'enter']);
+    expect(sum.matchesDisplay('42'), isTrue);
+    expect(
+      CalculatorCommand.parse(
+        'compute 5-20 with the calculator',
+      )!.matchesDisplay('−15'),
+      isTrue,
+    );
+    expect(
+      CalculatorCommand.parse(
+        'what is 3 / 2 in calculator?',
+      )!.matchesDisplay('1.5'),
+      isTrue,
+    );
+    expect(CalculatorCommand.parse('calculate 5/0 in calculator'), isNull);
+    expect(
+      CalculatorCommand.parse('calculate 2+2 and type it in Notepad'),
+      isNull,
+    );
+    expect(CalculatorCommand.parse('calculate 1+2+3 in calculator'), isNull);
+  });
+  test(
+    'literal edits verify one insertion, a real line break and selection',
+    () {
+      final append = EditorCommand.parse(
+        'append the words silver moon on a new line in notepad',
+      )!;
+      expect(append.insertion('blue ocean'), '\r\nsilver moon');
+      expect(append.insertion('blue ocean\n'), 'silver moon');
+      expect(
+        append.verified('blue ocean', 'blue ocean\nsilver moon', 'none'),
+        isTrue,
+      );
+      expect(
+        append.verified('blue ocean', 'blue oceansilver moon', 'none'),
+        isFalse,
+      );
+      expect(
+        append.verified(
+          'blue ocean',
+          'blue ocean\nsilver moonsilver moon',
+          'none',
+        ),
+        isFalse,
+      );
+      final replace = EditorCommand.parse(
+        'replace the selected text with blue ocean in Notepad',
+      )!;
+      expect(replace.verified('old text', 'blue ocean', 'all'), isTrue);
+      expect(
+        replace.verified('old text', 'old textblue ocean', 'all'),
+        isFalse,
+      );
+      final select = EditorCommand.parse('select all text in Notepad')!;
+      expect(select.verified('abc', 'abc', 'partial'), isFalse);
+      expect(select.verified('abc', 'abc', 'all'), isTrue);
+      expect(
+        EditorCommand.parse('type a story about a moon in Notepad'),
+        isNull,
+      );
+      expect(EditorCommand.parse('type hello in Word'), isNull);
+      expect(
+        EditorCommand.parse('type "A and B"', afterNotepadLaunch: true)!.text,
+        'A and B',
+      );
+    },
+  );
+  test('polite launches, File Explorer and quoted text stay intact', () {
+    final parser = TaskDecomposerService();
+    for (final text in [
+      'please open Google Chrome',
+      'open Google Chrome please',
+    ]) {
+      expect(parser.decompose(text).single.description, text);
+      expect(TaskIntent.launchAppName(text), 'Google Chrome');
+    }
+    expect(TaskIntent.launchAppName('open file explorer'), 'file explorer');
+    expect(
+      TaskIntent.launchAppName('open file explorer and find my file'),
+      isNull,
+    );
+    expect(TaskIntent.launchAppName('open file report'), isNull);
+    const text = 'open notepad and type "click then press enter"';
+    expect(parser.decompose(text).map((s) => s.description), [
+      'open notepad',
+      'type "click then press enter"',
+    ]);
+    for (final goal in [
+      text,
+      'select all text in Notepad',
+      'calculate 17 plus 25 in Calculator',
+      'type blue ocean in notepad',
+    ]) {
+      expect(TaskIntent.resolve(goal).surface, TaskSurface.desktop);
+    }
+    expect(
+      TaskIntent.resolve('open the website in my browser').surface,
+      TaskSurface.browser,
+    );
+  });
+  test('selection evidence reaches the model without a second text copy', () {
+    final state = ScreenState.fromJson({
+      'elements': [
+        {'id': 'node_0', 'selection': 'all', 'isFocused': true},
+      ],
+    });
+    expect(state.elements.single.toPromptJson()['selection'], 'all');
+  });
+  test(
+    'a tab label cannot finish a typing step without entering text',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final ai = ScriptedAi([
+        '{"action":{"type":"done"}}',
+        '{"action":{"type":"type","text":"blue ocean"}}',
+        '{"action":{"type":"done"}}',
+        '{"achieved":true,"evidence":"Editor contains blue ocean"}',
+      ]);
+      final input = TestInput(bridge);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: TestObservation(bridge),
+        input: input,
+      );
+      await agent.runTask('type blue ocean in Notepad');
+      expect(agent.status, AgentStatus.complete);
+      expect(input.dispatched, 1);
+      expect(ai.requests[1].last.content, contains('No text was typed'));
+    },
+  );
+  test('large observations keep the goal, focused index and recent result', () {
+    final state = ScreenState.fromJson({
+      'elements': List.generate(
+        350,
+        (i) => {
+          'id': 'node_$i',
+          'name': 'Control $i',
+          'isFocused': i == 349,
+          'windowTitle': 'repeated window metadata' * 20,
+          'hierarchyPath': '0/1/2/3/4/5/6/7/8',
+        },
+      ),
+    });
+    final history = List.generate(
+      25,
+      (i) => <String, dynamic>{
+        'action': {
+          'type': 'click',
+          'targetIndex': i,
+          'targetHintValue': 'X' * 500,
+        },
+        'result': {'status': 'executed', 'nextObservationSignature': 'H' * 500},
+      },
+    );
+    const goal = 'calculate 17 plus 25 in calculator';
+    final prompt = DesktopPromptFormatter.buildUserPrompt(goal, state, history);
+    final body = jsonDecode(prompt);
+    expect(body['goal'], goal);
+    expect(body['omittedElements'], greaterThan(0));
+    expect(body['ui_elements'].first['index'], 349);
+    expect(body['history'].last['targetIndex'], 24);
+    expect(prompt.length, lessThan(14000));
+    expect(history.first['action']['targetHintValue'], isNotEmpty);
+  });
+  test(
+    'launch followed by typing verifies each stage and respects launch failure',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final ai = ScriptedAi([
+        '{"action":{"type":"type","text":"blue ocean"}}',
+        '{"action":{"type":"done"}}',
+        '{"achieved":true,"evidence":"The editor contains blue ocean"}',
+      ]);
+      final input = TestInput(bridge);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: TestObservation(bridge),
+        input: input,
+      );
+      await agent.runTask('open Notepad and type blue ocean');
+      expect(agent.status, AgentStatus.complete);
+      expect(input.opened, ['Notepad']);
+      expect(input.dispatched, 1);
+      expect(ai.requests.first.last.content, contains('type blue ocean'));
+      input.failLaunch = true;
+      await agent.runTask('open Notepad and type blue ocean');
+      expect(agent.status, AgentStatus.error);
+      expect(input.dispatched, 1);
+      expect(ai.calls, 3);
+    },
+  );
   test(
     'native launch and negated website remain desktop through corrections',
     () {
@@ -264,7 +689,7 @@ void main() {
       expect(ai.calls, 2);
     },
   );
-  test('repeated unchanged actions fail instead of auto-completing', () async {
+  test('an unrequested second Enter is stopped before dispatch', () async {
     final bridge = PythonBridgeService(log: LoggingService());
     final action = jsonEncode({
       'action': {
@@ -273,15 +698,17 @@ void main() {
       },
     });
     final ai = ScriptedAi([action, action, action]);
+    final input = TestInput(bridge);
     final agent = DesktopAgentService(
       log: LoggingService(),
       aiProvider: TestAiProvider(ai),
       a11y: TestObservation(bridge),
-      input: TestInput(bridge),
+      input: input,
     );
     await agent.runTask('confirm this dialog');
     expect(agent.status, AgentStatus.error);
-    expect(agent.lastError, contains('progress'));
+    expect(input.dispatched, 1);
+    expect(agent.lastError, contains('Repeated keyboard input'));
   });
   test(
     'browser actions are validated and only ineffective repetition is stopped',

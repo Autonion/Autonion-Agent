@@ -40,8 +40,9 @@ class _PairingDialogState extends State<PairingDialog> {
         timer.cancel();
         return;
       }
-      final elapsed =
-          DateTime.now().difference(currentPairing.createdAt).inSeconds;
+      final elapsed = DateTime.now()
+          .difference(currentPairing.createdAt)
+          .inSeconds;
       final remaining = (120 - elapsed).clamp(0, 120);
       setState(() {
         _secondsLeft = remaining;
@@ -69,6 +70,7 @@ class _PairingDialogState extends State<PairingDialog> {
 
     // Format PIN into "123 456" for readability
     final pin = pairing.pin;
+    final comparison = conn.comparisonCode;
     final formattedPin = pin.length == 6
         ? '${pin.substring(0, 3)} ${pin.substring(3)}'
         : pin;
@@ -81,134 +83,153 @@ class _PairingDialogState extends State<PairingDialog> {
         padding: const EdgeInsets.symmetric(horizontal: 36, vertical: 32),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 420),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Icon Header
-              Container(
-                width: 64,
-                height: 64,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: LinearGradient(
-                    colors: [
-                      AppColors.primary.withAlpha(50),
-                      AppColors.accent.withAlpha(30),
-                    ],
-                  ),
-                  border: Border.all(
-                    color: AppColors.primary.withAlpha(120),
-                    width: 2,
-                  ),
-                ),
-                child: const Icon(
-                  Icons.phonelink_lock_rounded,
-                  color: AppColors.primary,
-                  size: 32,
-                ),
-              ).animate().scale(duration: 400.ms, curve: Curves.easeOutBack),
-              const SizedBox(height: 18),
-
-              // Title
-              Text(
-                'Pairing Request',
-                style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 0.5,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Icon Header
+                Container(
+                  width: 64,
+                  height: 64,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      colors: [
+                        AppColors.primary.withAlpha(50),
+                        AppColors.accent.withAlpha(30),
+                      ],
                     ),
-              ),
-              const SizedBox(height: 8),
-
-              // Device details
-              Text(
-                '${pairing.deviceName} (${pairing.remoteIp}) wants to connect to this agent.',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: AppColors.textSecondary,
+                    border: Border.all(
+                      color: AppColors.primary.withAlpha(120),
+                      width: 2,
                     ),
-              ),
-              const SizedBox(height: 24),
-
-              // PIN Container
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
-                decoration: BoxDecoration(
-                  color: AppColors.surfaceVariant.withAlpha(180),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: AppColors.primary.withAlpha(100),
-                    width: 1.5,
                   ),
-                ),
-                child: Text(
-                  formattedPin,
-                  style: const TextStyle(
-                    fontSize: 36,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 8,
+                  child: const Icon(
+                    Icons.phonelink_lock_rounded,
                     color: AppColors.primary,
-                    fontFamily: 'monospace',
+                    size: 32,
+                  ),
+                ).animate().scale(duration: 400.ms, curve: Curves.easeOutBack),
+                const SizedBox(height: 18),
+
+                // Title
+                Text(
+                  'Pairing Request',
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 0.5,
                   ),
                 ),
-              ),
-              const SizedBox(height: 14),
+                const SizedBox(height: 8),
 
-              Text(
-                'Enter this 6-digit PIN on your phone to approve.',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: AppColors.textSecondary,
-                    ),
-              ),
-              const SizedBox(height: 16),
-
-              // Countdown Indicator
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    Icons.timer_outlined,
-                    size: 16,
-                    color: _secondsLeft < 30
-                        ? AppColors.error
-                        : AppColors.textSecondary,
+                // Device details
+                Text(
+                  '${pairing.deviceName} (${pairing.remoteIp}) wants to connect to this agent.',
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: AppColors.textSecondary,
                   ),
-                  const SizedBox(width: 6),
-                  Text(
-                    'Expires in ${_secondsLeft}s',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                ),
+                const SizedBox(height: 24),
+
+                // PIN Container
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 28,
+                    vertical: 14,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceVariant.withAlpha(180),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: AppColors.primary.withAlpha(100),
+                      width: 1.5,
+                    ),
+                  ),
+                  child: Text(
+                    formattedPin,
+                    style: const TextStyle(
+                      fontSize: 36,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 8,
+                      color: AppColors.primary,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+
+                Text(
+                  'Enter this 6-digit PIN on your phone to approve.',
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 16),
+
+                if (comparison != null) ...[
+                  const Text(
+                    'Check that the security code matches your phone before entering the PIN.',
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 6),
+                  SelectableText(
+                    comparison,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                ],
+                // Countdown Indicator
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      Icons.timer_outlined,
+                      size: 16,
                       color: _secondsLeft < 30
                           ? AppColors.error
                           : AppColors.textSecondary,
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 24),
+                    const SizedBox(width: 6),
+                    Text(
+                      'Expires in ${_secondsLeft}s',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: _secondsLeft < 30
+                            ? AppColors.error
+                            : AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 24),
 
-              // Decline Button
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  onPressed: () {
-                    conn.cancelActivePairing();
-                  },
-                  icon: const Icon(Icons.close, size: 18),
-                  label: const Text('Decline Request'),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: AppColors.error,
-                    side: BorderSide(color: AppColors.error.withAlpha(120)),
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
+                // Decline Button
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () {
+                      conn.cancelActivePairing();
+                    },
+                    icon: const Icon(Icons.close, size: 18),
+                    label: const Text('Decline Request'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppColors.error,
+                      side: BorderSide(color: AppColors.error.withAlpha(120)),
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ).animate().scale(begin: const Offset(0.9, 0.9), duration: 250.ms).fadeIn(),

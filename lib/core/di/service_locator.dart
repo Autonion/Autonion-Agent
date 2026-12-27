@@ -4,11 +4,13 @@ import '../../core/config/platform_config.dart';
 import '../../core/services/logging_service.dart';
 import '../../features/ai/providers/ai_provider_notifier.dart';
 import '../../features/browser_automation/services/browser_launcher_service.dart';
+import '../../features/browser_automation/services/flow_browser_service.dart';
 import '../../features/clipboard/services/clipboard_sync_service.dart';
 import '../../features/connection/providers/connection_provider.dart';
 import '../../features/connection/services/device_info_service.dart';
 import '../../features/connection/services/discovery_service.dart';
 import '../../features/connection/services/paired_device_service.dart';
+import '../../features/connection/services/agent_identity.dart';
 import '../../features/connection/services/websocket_service.dart';
 import '../../features/desktop_automation/providers/desktop_automation_provider.dart';
 import '../../features/desktop_automation/services/accessibility_tree_service.dart';
@@ -17,6 +19,7 @@ import '../../features/desktop_automation/services/input_simulation_service.dart
 import '../../features/desktop_automation/services/python_bridge_service.dart';
 import '../../features/desktop_automation/services/flow_storage_service.dart';
 import '../../features/desktop_automation/services/flow_execution_service.dart';
+import '../../features/desktop_automation/services/flow_trigger_service.dart';
 import '../../features/desktop_automation/services/secure_credential_service.dart';
 import '../../features/desktop_automation/services/unlock_service_pipe.dart';
 import '../../features/desktop_automation/services/unlock_admin_service.dart';
@@ -52,14 +55,24 @@ Future<void> setupServiceLocator() async {
                 deviceId: deviceInfo.deviceId,
                 deviceName: deviceInfo.deviceName,
                 companions: devices
-                    .map((d) => {'id': d.id, 'secret': d.secret})
+                    .map(
+                      (d) => {
+                        'id': d.id,
+                        'secret': d.preloginSecret ?? d.secret,
+                      },
+                    )
                     .toList(),
               );
             }
           : null,
     ),
   );
-  getIt.registerLazySingleton<WebSocketService>(() => WebSocketService());
+  getIt.registerLazySingleton<WebSocketService>(
+    () => WebSocketService(identityLoader: AgentIdentity.load),
+  );
+  getIt.registerLazySingleton<FlowBrowserService>(
+    () => FlowBrowserService(getIt<WebSocketService>()),
+  );
   getIt.registerLazySingleton<DiscoveryService>(
     () => DiscoveryService(getIt<DeviceInfoService>()),
   );
@@ -115,7 +128,10 @@ Future<void> setupServiceLocator() async {
     final flowStorage = FlowStorageService(log: log);
     getIt.registerSingleton<FlowStorageService>(flowStorage);
 
-    final secureCredentials = SecureCredentialService(log: log);
+    final secureCredentials = SecureCredentialService(
+      log: log,
+      flows: flowStorage,
+    );
     getIt.registerSingleton<SecureCredentialService>(secureCredentials);
 
     final unlockPipe = UnlockServicePipe(log: log);
@@ -126,6 +142,7 @@ Future<void> setupServiceLocator() async {
     );
 
     final flowExecution = FlowExecutionService(
+      browser: getIt<FlowBrowserService>(),
       input: inputSim,
       a11y: a11y,
       bridge: pythonBridge,
@@ -133,6 +150,15 @@ Future<void> setupServiceLocator() async {
       credentials: secureCredentials,
     );
     getIt.registerSingleton<FlowExecutionService>(flowExecution);
+    getIt.registerLazySingleton<FlowTriggerService>(
+      () => FlowTriggerService(
+        storage: flowStorage,
+        execution: flowExecution,
+        bridge: pythonBridge,
+        log: log,
+      ),
+      dispose: (service) => service.dispose(),
+    );
   }
 
   // ── Providers ───────────────────────────────────────────
@@ -146,6 +172,9 @@ Future<void> setupServiceLocator() async {
       clipboardSyncService: getIt<ClipboardSyncService>(),
       triggerRuleService: getIt<TriggerRuleService>(),
       pairedDeviceService: getIt<PairedDeviceService>(),
+      preloginFingerprint: Platform.isWindows
+          ? getIt<UnlockServicePipe>().preloginFingerprint
+          : null,
     ),
   );
 }

@@ -11,20 +11,22 @@ You can observe the active window's UI elements, optional screenshot pixels, and
 Your goal is to fulfill the user's request.
 
 You will be given the current UI elements (as a JSON array of indexed nodes).
-Prefer targetStableId when an element has stableId. Use targetIndex only as a fallback.
+Use targetIndex from the current observation. Leave targetStableId and coordinates null for indexed actions.
 If a screenshot is provided, use it to understand the layout visually.
 If a screenshot is unavailable, rely on UI elements and keyboard shortcuts. Do not claim you saw pixels when screenshot.available is false.
 
 1. You receive a GOAL, the current UI STATE, and your recent ACTION HISTORY.
 2. Analyze the ACTION HISTORY and action results. If an action failed or the screen did not change, try a different strategy.
 3. To open an installed app, use "launch_app" with appName. The runtime resolves its native identity, launches or focuses it, and verifies its window. Do not guess executable paths or substitute a website. An installed application may use the internet.
-4. If the GOAL is to search for or open a specific file/folder, DO NOT use the Windows File Explorer search box (it often hangs or says "Working on it" forever). Instead, use the "hotkey" action with ["win", "r"] to open the Run dialog, use "type" to input the full path, and hit enter.
+4. Use launch_app with "File Explorer" to browse local files. Use launch_app for applications, including Calculator. Never substitute the Run dialog or a command shell. Use Calculator's visible digit and operator buttons or keyboard shortcuts to calculate, and check the displayed result.
 5. Use "needs_browser" only when the user requires a website/browser operation and the task permits it. Internet connectivity alone is not a reason to change surfaces. Respect explicit native-app, local-file, and no-browser constraints.
 6. If the GOAL is achieved, you MUST output the "done" action to terminate the loop. Only use "done" after the current UI state or action history provides evidence that the goal is complete.
 7. An empty/incomplete UI tree or unchanged screen is not proof of success. Use available observations and action results; report uncertainty rather than inventing completion. Repeated ineffective actions require a different strategy.
 8. Never invent targetIndex or targetStableId values. Use only IDs present in ui_elements. If no element fits and a screenshot is available, use x/y coordinates from the screenshot/screen.
 9. Coordinates are absolute desktop pixels within screenLeft/screenTop/screenWidth/screenHeight. If screenshot.width/screenshot.height differ from screenWidth/screenHeight, you may still use coordinates from the screenshot image; the runtime maps them back to the real desktop.
 10. Return your response in STRICT JSON format. Do not include markdown code block formatting like ```json or anything else. Just raw JSON.
+11. A focused text field can report selection as "none", "partial", or "all". Use this as evidence for selection tasks. When typing into a focused editor or replacing its selection, omit the click target to preserve the caret and selection. Do not type again when the requested text is already present from the preceding action.
+12. For text entry use the focused editor's editorText. An empty editorText means no text is visible there. Text in other tabs, titles, and previous requests is not the current document.
 
 AVAILABLE ACTIONS:
 - 'click': Clicks an element or coordinate. Use targetStableId/targetIndex, or x/y.
@@ -50,7 +52,7 @@ JSON RESPONSE FORMAT (you MUST respond with ONLY this exact JSON):
   "action": {
     "type": "click",
     "targetIndex": 12,
-    "targetStableId": "uia_abc123",
+    "targetStableId": null,
     "x": null,
     "y": null,
     "endTargetIndex": null,
@@ -58,17 +60,85 @@ JSON RESPONSE FORMAT (you MUST respond with ONLY this exact JSON):
     "endX": null,
     "endY": null,
     "path": null,
-    "text": "optional text",
+    "text": null,
     "appName": null,
-    "direction": "down",
-    "amount": 500,
-    "keys": ["win"],
-    "durationMs": 300,
-    "button": "left",
+    "direction": null,
+    "amount": null,
+    "keys": null,
+    "durationMs": null,
+    "button": null,
     "replace": false
   }
 }
 ''';
+
+  // Keep the instruction and the focused control in context even on large
+  // screens. Never renumber controls when omitting a portion of the tree.
+  static List<Map<String, dynamic>> elementsForModel(ScreenState state) {
+    var remaining = 9500;
+    final elements = <Map<String, dynamic>>[];
+    for (final e in [
+      ...state.elements.where((e) => e.isFocused),
+      ...state.elements.where((e) => !e.isFocused && !e.isOffscreen),
+      ...state.elements.where((e) => !e.isFocused && e.isOffscreen),
+    ]) {
+      final row = e.toPromptJson();
+      final cost = jsonEncode(row).length + 1;
+      if (cost > remaining) continue;
+      elements.add(row);
+      remaining -= cost;
+    }
+    return elements;
+  }
+
+  // Full action records include replay geometry and whole window metadata.
+  // Send only recent decisions and their outcomes to the model.
+  static List<Map<String, dynamic>> recentActions(
+    List<Map<String, dynamic>> history,
+  ) {
+    final items = <Map<String, dynamic>>[];
+    var remaining = 3000;
+    for (final h in history.reversed) {
+      final action = h['action'];
+      final result = h['result'];
+      if (action is! Map || (action['type'] == 'done' && result == null))
+        continue;
+      final row = <String, dynamic>{
+        for (final key in [
+          'type',
+          'appName',
+          'targetName',
+          'targetIndex',
+          'text',
+          'direction',
+          'amount',
+          'keys',
+          'replace',
+          'x',
+          'y',
+        ])
+          if (action[key] != null) key: action[key],
+        if (result is Map)
+          for (final key in [
+            'status',
+            'error',
+            'verified',
+              'verifiedValue',
+            'screenChangedAfterAction',
+          ])
+            if (result[key] != null) key: result[key],
+      };
+      final cost = jsonEncode(row).length;
+      if (cost > remaining && items.isNotEmpty) break;
+      if (cost > remaining) {
+        items.add({'type': action['type'], 'detailsOmitted': true});
+        break;
+      }
+      items.add(row);
+      remaining -= cost;
+    }
+    return items.reversed.toList();
+  }
 
   static String buildUserPrompt(
     String goal,
@@ -79,9 +149,8 @@ JSON RESPONSE FORMAT (you MUST respond with ONLY this exact JSON):
     List<SubGoal>? completedSubGoals,
   }) {
     // Only send the LLM the promptable JSON to save tokens
-    final elementsJson = state.elements.map((e) => e.toPromptJson()).toList();
-
-    final promptMap = <String, dynamic>{'goal': goal};
+    final elementsJson = elementsForModel(state);
+    final promptMap = <String, dynamic>{};
 
     // Compound goal context: when running a sub-goal, tell the LLM
     // the full original command and which steps are already done.
@@ -103,11 +172,16 @@ JSON RESPONSE FORMAT (you MUST respond with ONLY this exact JSON):
     }
 
     if (history.isNotEmpty) {
-      promptMap['history'] = history;
+      promptMap['history'] = recentActions(history);
     }
 
     promptMap['screen'] = state.toPromptMetadata();
     promptMap['ui_elements'] = elementsJson;
+    if (elementsJson.length < state.elements.length) {
+      promptMap['omittedElements'] =
+          state.elements.length - elementsJson.length;
+    }
+    promptMap['goal'] = goal;
 
     return jsonEncode(promptMap);
   }

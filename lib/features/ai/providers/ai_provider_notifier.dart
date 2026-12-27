@@ -196,39 +196,49 @@ class AiProviderNotifier extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Ensures Ollama is running if it is the selected provider.
-  /// Launches the Ollama desktop app so it uses the user's configured
-  /// models directory and settings.
-  Future<bool> ensureOllamaRunning() async {
-    if (_config.providerType != AiProviderType.ollama) return true;
+  Future<bool>? _startingOllama;
 
-    if (await _ollamaService.isAvailable()) {
-      return true;
+  Future<bool> ensureOllamaRunning() {
+    if (_config.providerType != AiProviderType.ollama) return Future.value(true);
+    return _startingOllama ??= _startOllama().whenComplete(
+      () => _startingOllama = null,
+    );
+  }
+
+  Future<bool> _startOllama() async {
+    if (await _ollamaService.isAvailable()) return true;
+    if (!{'localhost', '127.0.0.1', '::1'}.contains(_config.ollamaHost.toLowerCase())) {
+      return false;
     }
 
     _log.info('AiProvider', 'Ollama is offline. Attempting to start automatically...');
     try {
-      if (Platform.isWindows) {
-        // Launch the Ollama app exe — preserves user's model path config
-        final userProfile = Platform.environment['LOCALAPPDATA'] ?? '';
-        final ollamaExe = '$userProfile\\Programs\\Ollama\\Ollama.exe';
-        if (await File(ollamaExe).exists()) {
-          _log.info('AiProvider', 'Launching Ollama app: $ollamaExe');
-          Process.start(ollamaExe, [], mode: ProcessStartMode.detached);
-        } else {
-          // Fallback: try via PATH (e.g. user installed elsewhere)
-          _log.info('AiProvider', 'Ollama exe not found at default path, trying PATH...');
-          Process.start('ollama', ['serve'], runInShell: true, mode: ProcessStartMode.detached);
-        }
+      final directory = Platform.environment['LOCALAPPDATA'];
+      final root = '$directory\\Programs\\Ollama';
+      final app = File('$root\\ollama app.exe');
+      final cli = File('$root\\ollama.exe');
+      final models = _config.ollamaModelsPath?.trim() ?? '';
+      if (Platform.isWindows && directory != null && await app.exists() &&
+          models.isEmpty && _config.ollamaPort == 11434) {
+        // The tray app reads the user's model directory. The CLI without
+        // "serve" only prints help and exits.
+        await Process.start(app.path, [], mode: ProcessStartMode.detached);
       } else if (Platform.isMacOS) {
-        Process.start('open', ['-a', 'Ollama']);
-      } else if (Platform.isLinux) {
-        Process.start('ollama', ['serve'], runInShell: true, mode: ProcessStartMode.detached);
+        await Process.start('open', ['-a', 'Ollama']);
+      } else {
+        final bundled = Platform.isWindows && directory != null && await cli.exists();
+        await Process.start(bundled ? cli.path : 'ollama', ['serve'],
+          environment: {
+            if (models.isNotEmpty) 'OLLAMA_MODELS': models,
+            'OLLAMA_HOST': '127.0.0.1:${_config.ollamaPort}',
+          },
+          mode: ProcessStartMode.detached,
+        );
       }
-      
-      // Poll for availability (up to 20 seconds — app startup can be slow)
-      for (int i = 0; i < 20; i++) {
-        await Future.delayed(const Duration(seconds: 1));
+
+      final elapsed = Stopwatch()..start();
+      while (elapsed.elapsed < const Duration(seconds: 20)) {
+        await Future.delayed(const Duration(milliseconds: 500));
         if (await _ollamaService.isAvailable()) {
           _log.info('AiProvider', 'Ollama started successfully.');
           await _checkOllamaAvailability();

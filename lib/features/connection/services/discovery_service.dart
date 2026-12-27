@@ -17,6 +17,7 @@ class DiscoveryService extends ChangeNotifier {
   Timer? _retry;
   Timer? _networkCheck;
   int? _port;
+  String? tlsFingerprint;
   int _generation = 0;
   int _attempt = 0;
   int _failures = 0;
@@ -112,6 +113,8 @@ class DiscoveryService extends ChangeNotifier {
       );
       if (addresses.isNotEmpty)
         txt['host'] = Uint8List.fromList(utf8.encode(addresses.first));
+      final pin = tlsFingerprint;
+      if (pin != null) txt['tls_sha256'] = Uint8List.fromList(utf8.encode(pin));
       txt['ws_port'] = Uint8List.fromList(utf8.encode('$port'));
       txt['ws_path'] = Uint8List.fromList(utf8.encode('/automation'));
       final registration = _register(

@@ -11,6 +11,13 @@ class NativeAppTests(unittest.TestCase):
         self.app = {'name': 'ChatGPT', 'kind': 'packaged', 'aumid': 'OpenAI.ChatGPT_abc!App'}
         self.window = {'hwnd': 7, 'title': 'ChatGPT', 'processId': 10, 'isVisible': True, 'isMinimized': False}
 
+    def test_notepad_popup_is_not_the_editor_even_with_matching_identity(self):
+        app = dict(self.app, name='Notepad', aumid='Microsoft.WindowsNotepad_xyz!App')
+        window = dict(self.window, processName='Notepad.exe', className='Popup')
+        lookup = lambda pid: app['aumid']
+        self.assertFalse(window_matches(app, window, lookup))
+        self.assertTrue(window_matches(app, dict(window, className='Notepad'), lookup))
+
     def test_packaged_identity_is_resolved_and_web_shortcuts_are_excluded(self):
         web = {'name': 'ChatGPT', 'kind': 'win32', 'path': r'C:\links\ChatGPT.lnk',
                'executable': r'C:\Chrome\chrome.exe', 'arguments': '--app=https://chatgpt.com'}
@@ -23,6 +30,37 @@ class NativeAppTests(unittest.TestCase):
         other = dict(self.app, aumid='Another.App_abc!App')
         with self.assertRaisesRegex(RuntimeError, 'Multiple'):
             resolve_app('ChatGPT', [self.app, other])
+
+    def test_aliases_preserve_exact_matches_ambiguity_and_native_identity(self):
+        for alias, label in [('chrome', 'Google Chrome'), ('ms paint', 'Paint'),
+                             ('calc', 'Calculator'), ('vlc', 'VLC media player'),
+                             ('mozilla firefox', 'Firefox'), ('vs code', 'Visual Studio Code')]:
+            app = dict(self.app, name=label)
+            self.assertEqual(resolve_app(alias, [app]), app)
+            exact = dict(app, name=alias, aumid='Custom.App!App')
+            self.assertEqual(resolve_app(alias, [app, exact]), exact)
+            with self.assertRaisesRegex(RuntimeError, 'Multiple'):
+                resolve_app(alias, [app, dict(exact, name=label)])
+        web = dict(name='Google Chrome', kind='win32', executable=r'C:\Chrome.exe',
+                   arguments='--app-id=abc')
+        with self.assertRaisesRegex(RuntimeError, 'not found'):
+            resolve_app('chrome', [web])
+
+    def test_shared_frame_must_host_the_requested_application(self):
+        window = dict(self.window, className='ApplicationFrameWindow',
+                      processName='ApplicationFrameHost.exe')
+        lookup = {11: self.app['aumid'], 12: 'Other.App!App'}.get
+        self.assertTrue(window_matches(self.app, window, lookup, lambda h: {11} if h == 7 else set()))
+        for pids in [set(), {12}, {11, 12}, {99}]:
+            self.assertFalse(window_matches(self.app, window, lookup, lambda h: pids))
+        for invalid in [dict(window, isCloaked=True), dict(window, processName='other.exe')]:
+            self.assertFalse(window_matches(self.app, invalid, lookup, lambda h: {11}))
+
+    def test_explorer_shell_is_not_a_folder_window(self):
+        app = dict(kind='win32', executable=r'C:\Windows\explorer.exe')
+        window = dict(processPath=app['executable'])
+        self.assertFalse(window_matches(app, dict(window, className='Shell_TrayWnd')))
+        self.assertTrue(window_matches(app, dict(window, className='CabinetWClass')))
 
     def test_browser_window_with_same_title_is_not_native_app_evidence(self):
         self.assertFalse(window_matches(self.app, self.window, get_aumid=lambda pid: None))
@@ -45,6 +83,11 @@ class NativeAppTests(unittest.TestCase):
 
     def test_existing_window_is_focused_without_duplicate_launch(self):
         self.assertEqual(self.launch(lambda: [self.window])['status'], 'verified')
+        self.launcher.assert_not_called()
+
+    def test_failed_foreground_does_not_open_a_second_copy(self):
+        with self.assertRaisesRegex(RuntimeError, 'could not be verified'):
+            self.launch(lambda: [self.window], foreground=False)
         self.launcher.assert_not_called()
 
     def test_launch_without_visible_foreground_window_fails(self):

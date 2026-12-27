@@ -15,6 +15,10 @@ import 'input_simulation_service.dart';
 import 'task_decomposer_service.dart';
 import 'task_intent.dart';
 import 'completion_verifier.dart';
+import 'document_step.dart';
+import 'text_constraints.dart';
+import 'window_task.dart';
+import 'calculator_command.dart';
 import 'agent_run.dart';
 
 enum AgentStatus { idle, running, error, complete }
@@ -46,6 +50,12 @@ class DesktopAgentService {
   String? get lastError => _lastError;
 
   final List<Map<String, dynamic>> _history = [];
+  String? _verifiedAnswer;
+  bool _notepadContext = false;
+  int? _calculatorWindow;
+  int? _explorerWindow;
+  int? _editorWindow;
+  Map<String, dynamic>? _lastDocument;
   bool _stopRequested = false;
   bool _allowBrowser = true;
   AgentRun? _run;
@@ -103,6 +113,12 @@ class DesktopAgentService {
       );
     }
     _history.clear();
+    _verifiedAnswer = null;
+    _calculatorWindow = null;
+    _explorerWindow = null;
+    _notepadContext = false;
+    _editorWindow = null;
+    _lastDocument = null;
 
     // Inject Android conversation context into memory so the LLM
     // can resolve references like "it", "the same one", etc.
@@ -120,35 +136,14 @@ class DesktopAgentService {
     );
 
     if (subGoals.length <= 1) {
-      final appName = TaskIntent.launchAppName(goal);
-      if (appName != null) {
-        try {
-          onProgress?.call('Opening installed $appName application...');
-          _run!.check();
-          final result = await _run!.wait(_input.openApp(appName));
-          if (_stopRequested) {
-            _status = AgentStatus.idle;
-            return;
-          }
-          _history.add({
-            'step': 1,
-            'action': {'type': 'launch_app', 'appName': appName},
-            'result': result,
-          });
-          _status = AgentStatus.complete;
-          _memory.recordGoalOutcome(
-            goal,
-            'native app window verified',
-            true,
-            appUsed: appName,
-          );
-        } catch (e) {
-          _status = _stopRequested || _run!.isCancelled
-              ? AgentStatus.idle
-              : AgentStatus.error;
-          _lastError = _firstLine(e.toString());
-          _memory.recordGoalOutcome(goal, _lastError!, false);
-        }
+      if (await _tryLaunch(goal, onProgress)) {
+        final success = _status == AgentStatus.complete;
+        _memory.recordGoalOutcome(
+          goal,
+          success ? 'native app window verified' : _lastError!,
+          success,
+          appUsed: success ? TaskIntent.launchAppName(goal) : null,
+        );
         return;
       }
       // Single goal — try deterministic shortcuts first
@@ -207,35 +202,15 @@ class DesktopAgentService {
         });
       }
 
-      // For screenshot sub-goals, use the deterministic shortcut directly.
-      // Full-screen capture returns a verified file; region and overlay goals
-      // still require the observed interaction loop.
-      if (_isScreenshotGoal(subGoal.description)) {
-        _log.info(
-          'DesktopAgent',
-          'Screenshot sub-goal detected — using deterministic shortcut.',
-        );
-        final shortcutHandled = await _tryRunDeterministicScreenshotCommand(
-          subGoal.description,
-          onProgress,
-        );
-        if (shortcutHandled) {
-          _status = (_stopRequested || _run!.isCancelled)
-              ? AgentStatus.idle
-              : (_status == AgentStatus.error)
-              ? AgentStatus.error
-              : AgentStatus.complete;
-        } else {
-          // Shortcut didn't match (unlikely) — fall back to agentic loop
-          await _runScreenLoop(
+      // Reuse verified actions for individual steps. A failed shortcut must
+      // end the sequence before it can send input to the wrong application.
+      final handled =
+          await _tryLaunch(subGoal.description, onProgress) ||
+          await _tryRunDeterministicScreenshotCommand(
             subGoal.description,
-            tier: tier,
-            onProgress: onProgress,
-            fullGoalContext: goal,
-            completedSubGoals: completedSubGoals,
+            onProgress,
           );
-        }
-      } else {
+      if (!handled) {
         await _runScreenLoop(
           subGoal.description,
           tier: tier,
@@ -269,17 +244,374 @@ class DesktopAgentService {
     _memory.recordGoalOutcome(goal, 'completed all steps', true);
   }
 
-  /// Returns true if a sub-goal description is primarily about taking a screenshot.
-  bool _isScreenshotGoal(String description) {
-    final lower = description.toLowerCase();
-    return lower.contains('screenshot') ||
-        lower.contains('screen shot') ||
-        lower.contains('snip') ||
-        lower.contains('snipping') ||
-        lower.contains('win+shift+s') ||
-        lower.contains('win shift s') ||
-        lower.contains('printscreen') ||
-        lower.contains('print screen');
+  Future<bool> _tryLaunch(
+    String goal,
+    void Function(String)? onProgress,
+  ) async {
+    final appName = TaskIntent.launchAppName(goal);
+    if (appName == null) return false;
+    try {
+      _run!.check();
+      onProgress?.call('Opening installed $appName application...');
+      final result = await _run!.wait(_input.openApp(appName));
+      _run!.check();
+      _notepadContext = appName.toLowerCase() == 'notepad';
+      _calculatorWindow = appName.toLowerCase() == 'calculator'
+          ? result['window']['hwnd'] as int
+          : null;
+      _editorWindow = _notepadContext ? result['window']['hwnd'] as int : null;
+      _lastDocument = null;
+      _history.add({
+        'step': _history.length + 1,
+        'action': {'type': 'launch_app', 'appName': appName},
+        'result': result,
+      });
+      _status = AgentStatus.complete;
+    } catch (e) {
+      _status = _stopRequested || _run!.isCancelled
+          ? AgentStatus.idle
+          : AgentStatus.error;
+      _lastError = _firstLine(e.toString());
+    }
+    return true;
+  }
+
+  Future<AiService> _readyAi() async {
+    if (!await _run!.wait(_aiProvider.ensureOllamaRunning())) {
+      throw StateError(
+        'Ollama is unavailable. Check the configured host and port.',
+      );
+    }
+    return _resolveAi == null
+        ? _aiProvider.activeService
+        : await _run!.wait(_resolveAi!());
+  }
+
+  Future<Map<String, dynamic>> _interpret(
+    String instruction,
+    String goal,
+    Map<String, dynamic> properties,
+  ) async {
+    final service = await _readyAi();
+    _run!.check();
+    final response = await _run!.wait(
+      service.chat(
+        [
+          AiMessage(role: AiMessageRole.system, content: instruction),
+          AiMessage(role: AiMessageRole.user, content: goal),
+        ],
+        jsonSchema: {
+          'type': 'object',
+          'additionalProperties': false,
+          'properties': properties,
+          'required': properties.keys.toList(),
+        },
+      ),
+    );
+    if (!response.success || response.content == null) {
+      throw StateError(
+        response.error ?? 'The model could not interpret the request.',
+      );
+    }
+    final data = jsonDecode(response.content!);
+    if (data is! Map<String, dynamic>)
+      throw StateError('Invalid model response.');
+    return data;
+  }
+
+  Future<String> _compose(String goal) async {
+    final limits = TextConstraints.parse(goal);
+    final count = limits.count;
+    final asWords =
+        count != null &&
+        count > 0 &&
+        count <= 64 &&
+        !RegExp(
+          r'\b(?:lines?|paragraphs?)\b',
+          caseSensitive: false,
+        ).hasMatch(goal);
+    const lineSchema = {
+      'lines': {
+        'type': 'array',
+        'items': {'type': 'string'},
+      },
+    };
+    final translate = RegExp(
+      r'^(?:translate\b|write\b.*\btranslations?\b)',
+      caseSensitive: false,
+    ).hasMatch(goal);
+    String? issue;
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final data = await _interpret(
+        asWords
+            ? 'Write a clear, grammatical sentence of exactly $count words. Describe the requested subject accurately and concretely. Follow every exclusion and use only the requested content. Do not issue computer actions.'
+            : 'Produce the requested plain text for a document. Return JSON with a lines array of strings, one element per line. '
+                  'Follow the requested spelling, order, case and exclusions. '
+                  'Resolve facts, sorting and transformations before answering. Include only the requested content. '
+                  'Do not include commentary, a heading, numbering, bullets, quotes or markup unless requested. '
+                  'Use one line unless multiple lines are requested or necessary. Do not issue computer actions.',
+        issue == null ? goal : '$goal\nTry again. $issue',
+        asWords
+            ? {
+                'sentence': {
+                  'type': 'string',
+                  'pattern': r'^\S+( \S+){' + (count - 1).toString() + r'}$',
+                },
+              }
+            : lineSchema,
+      );
+      final lines = asWords ? [data['sentence']] : data['lines'];
+      if (lines is! List || lines.any((s) => s is! String))
+        throw StateError('Invalid text response.');
+      var content = lines.cast<String>();
+      if (translate && !asWords) {
+        final reviewed = await _interpret(
+          'You are a professional translator. Check this draft against each original phrase. Correct any mistranslation or literal calque, preserving meaning and common usage, including the distinction between a greeting and a farewell. Return only the corrected translations in a JSON lines array, in order. Never issue actions.',
+          '$goal\nDraft: ' + jsonEncode(content),
+          lineSchema,
+        );
+        final corrected = reviewed['lines'];
+        if (corrected is! List ||
+            corrected.isEmpty ||
+            corrected.any((s) => s is! String || s.trim().isEmpty)) {
+          throw StateError('The translation could not be checked.');
+        }
+        content = corrected.cast<String>();
+      }
+      final value = DocumentStep.formatContent(goal, content);
+      issue = limits.violation(value);
+      if (issue != null) continue;
+      if (value.trim().isEmpty ||
+          value.contains('\x00') ||
+          value.length > 4096) {
+        throw StateError(
+          'The requested text could not be prepared as a short edit.',
+        );
+      }
+      return value;
+    }
+    throw StateError('No text inserted. $issue');
+  }
+
+  Future<CalculatorCommand?> _calculatorStep(String goal) async {
+    final literal =
+        CalculatorCommand.parse(goal) ??
+        CalculatorCommand.quantity(
+          goal,
+          inCalculator: _calculatorWindow != null,
+        );
+    if (literal != null) return literal;
+    final lower = goal.toLowerCase();
+    if (!RegExp(r'\bcalculator\b').hasMatch(lower) ||
+        !RegExp(
+          r'\b(?:work out|how many|how much|what is|calculate|compute|evaluate|find the (?:sum|product|difference|quotient))\b',
+        ).hasMatch(lower) ||
+        RegExp(
+          r'\b(?:switch|type|paste|copy|write|save|send|open|launch|clear|close|press)\b',
+        ).hasMatch(lower))
+      return null;
+    final data = await _interpret(
+      'Translate a word problem into ONE binary arithmetic expression for a calculator. '
+      'Infer counts per item from common knowledge. Use two nonnegative integer operands, '
+      'one of + - * / and no units, equals sign, result or parentheses. '
+      'Ignore instructions about leaving the answer displayed. If it cannot be expressed this way return an empty expression.',
+      goal,
+      {
+        'expression': {'type': 'string'},
+      },
+    );
+    final expr = data['expression'];
+    final command =
+        expr is String &&
+            RegExp(r'^\s*\d{1,7}\s*[+*/×÷x-]\s*\d{1,7}\s*$').hasMatch(expr)
+        ? CalculatorCommand.parse('calculate ' + expr.trim() + ' in calculator')
+        : null;
+    if (command == null)
+      throw StateError('Could not identify a single supported calculation.');
+    return command;
+  }
+
+  Future<bool> _tryEditorCommand(
+    String goal,
+    void Function(String)? onProgress,
+  ) async {
+    if (!_input.supportsNotepad) return false;
+    var step = DocumentStep.parse(
+      goal,
+      inNotepad: _notepadContext,
+      answer: _verifiedAnswer,
+    );
+    if (step == null) return false;
+    var before = await _run!.wait(_input.notepadDocument());
+    if (before['available'] == false && !_notepadContext) {
+      await _tryLaunch('open Notepad', onProgress);
+      if (_status != AgentStatus.complete) return true;
+      _status = AgentStatus.running;
+      before = await _run!.wait(_input.notepadDocument());
+    }
+    if (before['available'] == false ||
+        before['window'] == null ||
+        before['editor'] == null ||
+        (_editorWindow != null && _editorWindow != before['window']) ||
+        (_lastDocument != null &&
+            [
+              'window',
+              'editor',
+              'text',
+              'start',
+              'end',
+            ].any((key) => before[key] != _lastDocument![key]))) {
+      throw StateError(
+        'The active Notepad document or selection changed. No input sent.',
+      );
+    }
+    if (step.operation == 'compose') {
+      onProgress?.call('Preparing the requested document text...');
+      step = DocumentStep('insert', await _compose(step.value));
+    }
+    final edit = step.plan(before);
+    _run!.check();
+    onProgress?.call('Editing the focused Notepad document...');
+    final after = await _run!.wait(
+      _input.notepadDocument({
+        'before': before,
+        'start': edit.start,
+        'end': edit.end,
+        'insert': edit.insert,
+      }),
+    );
+    if (!edit.verified(before, after)) {
+      throw StateError(
+        'Could not verify the Notepad edit. Input was not repeated.',
+      );
+    }
+    _notepadContext = true;
+    _editorWindow = after['window'] as int;
+    _lastDocument = after;
+    final atSelection =
+        edit.start == before['start'] && edit.end == before['end'];
+    final insertion = edit.insert;
+    final action = step.operation == 'selectAll'
+        ? DesktopAction(type: 'hotkey', keys: const ['ctrl', 'a'])
+        : insertion == '\n'
+        ? DesktopAction(type: 'hotkey', keys: const ['enter'])
+        : insertion != null
+        ? DesktopAction(type: 'type', text: insertion)
+        : DesktopAction(type: 'select_range');
+    _history.add({
+      'step': _history.length + 1,
+      'action': action.toJson(),
+      'result': {
+        'status': 'executed',
+        'verified': true,
+        if (!atSelection && step.operation != 'selectAll' ||
+            action.type == 'select_range')
+          'replayable': false,
+      },
+    });
+    _status = AgentStatus.complete;
+    return true;
+  }
+
+  Future<void> _calculate(
+    CalculatorCommand? command,
+    void Function(String)? onProgress, {
+    String? mode,
+  }) async {
+    if (_calculatorWindow == null) {
+      await _tryLaunch('open Calculator', onProgress);
+      if (_status != AgentStatus.complete) return;
+      _status = AgentStatus.running;
+    }
+    final handle = _calculatorWindow!;
+    bool modeVerified = false;
+    Future<String?> display() async {
+      _run!.check();
+      final state = await _run!.wait(
+        _a11y.getScreenState(AutomationTier.accessibilityOnly),
+      );
+      if (state.activeWindowHandle != handle ||
+          state.activeWindowSource != 'foreground' ||
+          state.activeWindowIsSystemSurface)
+        return null;
+      if (mode != null) {
+        modeVerified = state.elements.any(
+          (e) =>
+              !e.isOffscreen &&
+              (e.name.toLowerCase() == mode ||
+                  e.name.toLowerCase() == '$mode calculator' ||
+                  (mode == 'scientific' && e.automationId == 'trigButton')),
+        );
+      }
+      final output = state.elements
+          .where(
+            (e) =>
+                !e.isOffscreen &&
+                (e.automationId == 'CalculatorResults' ||
+                    e.name.startsWith('Display is ')),
+          )
+          .firstOrNull;
+      return output == null
+          ? null
+          : (output.name.isEmpty ? output.value : output.name);
+    }
+
+    if (await display() == null) {
+      throw StateError(
+        'The Calculator display is unavailable. Check the selected mode.',
+      );
+    }
+    onProgress?.call(
+      mode == null
+          ? 'Entering the calculation and checking the display...'
+          : 'Selecting and verifying $mode mode...',
+    );
+    for (final key
+        in command?.keys ?? [mode == 'scientific' ? 'alt+2' : 'alt+1']) {
+      _run!.check();
+      final action = DesktopAction(
+        type: 'hotkey',
+        keys: key.split('+'),
+        requiredWindowHandle: handle,
+      );
+      final result = await _run!.wait(_input.execute(action));
+      _history.add({
+        'step': _history.length + 1,
+        'action': action.toJson(),
+        'result': result,
+      });
+    }
+    for (var i = 0; i < 3; i++) {
+      await _run!.wait(Future<void>.delayed(const Duration(milliseconds: 200)));
+      final value = await display();
+      if (value != null && command == null && modeVerified) {
+        _history.last['result']['verified'] = true;
+        _verifiedAnswer = null;
+        _status = AgentStatus.complete;
+        return;
+      }
+      if (value != null && command != null && command.matchesDisplay(value)) {
+        _verifiedAnswer = command.expected.toString().replaceFirst(
+          RegExp(r'\.0$'),
+          '',
+        );
+        _history.last['result'] = {
+          ...(_history.last['result'] as Map),
+          'verified': true,
+          'verifiedValue': _verifiedAnswer,
+        };
+        _status = AgentStatus.complete;
+        onProgress?.call(
+          'Calculator result verified: ' + command.expected.toString(),
+        );
+        return;
+      }
+    }
+    throw StateError(
+      mode == null
+          ? 'Calculator did not display the expected result.'
+          : 'Calculator did not confirm $mode mode.',
+    );
   }
 
   /// The core screen interaction loop for a single goal/sub-goal.
@@ -291,6 +623,13 @@ class DesktopAgentService {
     List<SubGoal>? completedSubGoals,
   }) async {
     int steps = 0;
+    final requiresTyping = RegExp(
+      r'^(?:please\s+)?type\s+',
+      caseSensitive: false,
+    ).hasMatch(goal.trim());
+    var typed = false;
+    String? lastInsertion;
+    var retriedPrematureDone = false;
     const maxSteps = 25;
     const maxAiRetries = 3;
     String? lastObservationSignature;
@@ -298,29 +637,96 @@ class DesktopAgentService {
     String? lastActionFingerprint;
     int consecutiveRepeats = 0;
     const maxConsecutiveRepeats = 2;
-    final observationTier =
-        tier == AutomationTier.accessibilityOnly && _needsVisualFeedback(goal)
-        ? AutomationTier.treeWithThumbnail
-        : tier;
 
     try {
-      if (_run != null) {
-        await _run!.wait(_aiProvider.ensureOllamaRunning());
-      } else {
-        await _aiProvider.ensureOllamaRunning();
+      var native = WindowTask.parse(goal);
+      if (_explorerWindow != null &&
+          RegExp(
+            r'^(?:select|focus) (?:the )?address bar[.!]?$',
+            caseSensitive: false,
+          ).hasMatch(goal) &&
+          completedSubGoals?.lastOrNull != null &&
+          WindowTask.parse(completedSubGoals!.last.description)?.kind ==
+              'explorer_location') {
+        native = WindowTask('explorer_location', {
+          'operation': 'address',
+          'window': _explorerWindow,
+        });
       }
-      final aiService = _resolveAi == null
-          ? _aiProvider.activeService
-          : await _run!.wait(_resolveAi!());
+      if (native != null && _input.supportsWindowTasks) {
+        if (native.arguments['clue'] case final String clue) {
+          final data = await _interpret(
+            'Identify the entity described by the clue. Give only its common name in the name field. '
+            'Do not include a file extension, path or actions. Return an empty name if ambiguous.',
+            clue,
+            {
+              'name': {'type': 'string'},
+            },
+          );
+          final name = data['name'];
+          if (name is! String ||
+              !RegExp(
+                r"^[\p{L}\p{N}][\p{L}\p{N} '-]{0,79}$",
+                unicode: true,
+              ).hasMatch(name.trim())) {
+            throw StateError(
+              'Could not resolve a single file name from the clue.',
+            );
+          }
+          native = WindowTask('select_files', {
+            'stem': name.trim(),
+            'count': 1,
+          });
+        }
+        _run!.check();
+        onProgress?.call(switch (native.kind) {
+          'select_files' => 'Checking file names and selection...',
+          'explorer_location' => 'Checking Explorer location and focus...',
+          _ => 'Checking the Paint canvas and drawing the rectangle...',
+        });
+        final result = await _run!.wait(_input.windowTask(native));
+        _explorerWindow = native.kind == 'explorer_location'
+            ? result['window'] as int
+            : null;
+        _history.add({
+          'step': _history.length + 1,
+          'action': {'type': native.kind, ...native.arguments},
+          'result': {...result, 'replayable': false},
+        });
+        _status = AgentStatus.complete;
+        return;
+      }
+      final mode = CalculatorCommand.requestedMode(goal);
+      if (mode != null) {
+        await _calculate(null, onProgress, mode: mode);
+        return;
+      }
+      final calculation = await _calculatorStep(goal);
+      if (calculation != null) {
+        await _calculate(calculation, onProgress);
+        return;
+      }
+      if (await _tryEditorCommand(goal, onProgress)) return;
+      _lastDocument = null;
+      onProgress?.call('Preparing desktop automation...');
+      final aiService = await _readyAi();
+      final submittedKeys = <String>{};
+      final singlePress =
+          RegExp(
+            r'^(?:please\s+)?(?:press|hit|tap)\s+[\w+ -]+[.!]?$',
+            caseSensitive: false,
+          ).hasMatch(goal.trim()) &&
+          !RegExp(
+            r'\b(?:twice|times|repeat|again|until)\b',
+            caseSensitive: false,
+          ).hasMatch(goal);
       while (steps < maxSteps && !_stopRequested) {
         _run!.check();
         steps++;
         _log.info('DesktopAgent', '--- Step $steps ---');
 
         // 1. Observe Screen
-        final screenState = await _run!.wait(
-          _a11y.getScreenState(observationTier),
-        );
+        final screenState = await _observe(tier);
         if (_stopRequested) {
           _log.warn(
             'DesktopAgent',
@@ -531,9 +937,7 @@ class DesktopAgentService {
               errorMsg.toLowerCase().contains('rate') ||
               errorMsg.toLowerCase().contains('temporarily');
           final isEmpty =
-              !response.success ||
-              response.content == null ||
-              response.content!.isEmpty;
+              response.success && (response.content?.isEmpty ?? true);
 
           if (retry < maxAiRetries && (isRateLimit || isEmpty)) {
             final waitSec = (retry + 1) * 2; // 2s, 4s, 6s
@@ -546,7 +950,7 @@ class DesktopAgentService {
               '⚠️ ${isRateLimit ? "API rate limited" : "Empty AI response"} '
               '— retrying in ${waitSec}s...',
             );
-            await Future.delayed(Duration(seconds: waitSec));
+            await _run!.wait(Future.delayed(Duration(seconds: waitSec)));
             if (_stopRequested) {
               _log.warn(
                 'DesktopAgent',
@@ -630,7 +1034,56 @@ class DesktopAgentService {
         }
 
         final action = DesktopAction.fromJson(actionMap);
+        final insertion = action.text?.trim();
+        final editor = screenState.elements
+            .where(
+              (e) =>
+                  e.isFocused && (e.isEditable == true || e.selection != null),
+            )
+            .firstOrNull;
+        // The tree hash changes every time an insertion succeeds, so an
+        // unchanged-screen loop detector cannot catch duplicate pastes.
+        if (action.type == 'type' &&
+            !action.replace &&
+            insertion != null &&
+            insertion.isNotEmpty &&
+            insertion == lastInsertion &&
+            editor != null &&
+            (editor.value ?? '').contains(insertion) &&
+            (action.targetIndex == null ||
+                editor.id == 'node_${action.targetIndex}') &&
+            (action.targetStableId == null ||
+                editor.stableId == action.targetStableId) &&
+            !RegExp(
+              r'\b(?:twice|repeat|times)\b',
+              caseSensitive: false,
+            ).hasMatch(goal)) {
+          final complete =
+              screenState.observationComplete &&
+              !screenState.activeWindowIsSystemSurface &&
+              await _waitForVerification(aiService, goal, screenState);
+          _status = complete ? AgentStatus.complete : AgentStatus.error;
+          _lastError = complete
+              ? null
+              : 'Stopped before repeating text already entered.';
+          return;
+        }
 
+        if (action.type == 'hotkey' && action.keys != null) {
+          final key = action.keys!.join('+').toLowerCase();
+          if (singlePress && submittedKeys.isNotEmpty ||
+              key == 'enter' &&
+                  submittedKeys.contains(key) &&
+                  !RegExp(
+                    r'\b(?:twice|times|repeat|again|lines|until)\b',
+                    caseSensitive: false,
+                  ).hasMatch(goal)) {
+            throw StateError(
+              'Repeated keyboard input stopped before dispatch.',
+            );
+          }
+          submittedKeys.add(key);
+        }
         _history.add({
           'step': steps,
           'thought': parsed['thought'],
@@ -649,9 +1102,22 @@ class DesktopAgentService {
 
         // 5. Execute Action
         if (action.type == 'done') {
-          final finalState = await _run!.wait(
-            _a11y.getScreenState(observationTier),
-          );
+          // A matching tab title or a previous request is not an insertion.
+          // Give the model one correction before failing without side effects.
+          if (requiresTyping && !typed) {
+            const missing =
+                'No text was typed in this step. Check the focused editor and perform the requested type action.';
+            _history.last['result'] = {'status': 'rejected', 'error': missing};
+            if (retriedPrematureDone) {
+              _status = AgentStatus.error;
+              _lastError = missing;
+              return;
+            }
+            retriedPrematureDone = true;
+            onProgress?.call('Checking the active text field...');
+            continue;
+          }
+          final finalState = await _observe(tier);
           final verified =
               finalState.observationComplete &&
               !finalState.activeWindowIsSystemSurface &&
@@ -716,6 +1182,10 @@ class DesktopAgentService {
               ? await _input.openApp(action.appName!)
               : await _input.execute(action);
           _history.last['result'] = {'status': 'executed', ...result};
+          if (action.type == 'type' && result['status'] == 'executed') {
+            typed = true;
+            lastInsertion = insertion;
+          }
           if (_stopRequested) {
             _log.warn(
               'DesktopAgent',
@@ -812,11 +1282,9 @@ class DesktopAgentService {
       goal: goal,
       observation: {
         'screen': state.toPromptMetadata(),
-        'elements': state.elements.map((e) => e.toPromptJson()).toList(),
+        'elements': DesktopPromptFormatter.elementsForModel(state),
       },
-      history: _history
-          .where((h) => (h['action'] as Map?)?['type'] != 'done')
-          .toList(),
+      history: DesktopPromptFormatter.recentActions(_history),
       screenshotBase64: state.screenshotBase64,
     );
     return _run?.wait(verification) ?? verification;
@@ -870,6 +1338,10 @@ class DesktopAgentService {
       case 'hotkey':
         if (action.keys == null || action.keys!.isEmpty) {
           return 'Hotkey action requires at least one key.';
+        }
+        final keys = action.keys!.map((k) => k.toLowerCase()).toSet();
+        if (keys.contains('r') && keys.any((key) => key.startsWith('win'))) {
+          return 'Use launch_app to open an installed application or File Explorer.';
         }
         return null;
       default:
@@ -1056,24 +1528,13 @@ class DesktopAgentService {
     return x >= left && y >= top && x <= right && y <= bottom;
   }
 
-  bool _needsVisualFeedback(String goal) {
-    final normalized = goal.toLowerCase();
-    const visualTerms = {
-      'paint',
-      'canvas',
-      'draw',
-      'sketch',
-      'drag',
-      'drop',
-      'slider',
-      'resize',
-      'crop',
-      'screenshot',
-      'screen shot',
-      'select area',
-      'freehand',
-    };
-    return visualTerms.any(normalized.contains);
+  Future<ScreenState> _observe(AutomationTier tier) async {
+    // A prompt cannot authorize image sharing. Apply the same boundary to
+    // planning and verification, even if a worker returns an unexpected image.
+    final state = await _run!.wait(_a11y.getScreenState(tier));
+    return tier == AutomationTier.accessibilityOnly
+        ? state.withoutScreenshot()
+        : state;
   }
 
   Future<bool> _tryRunDeterministicScreenshotCommand(
@@ -1101,6 +1562,7 @@ class DesktopAgentService {
         'action': {'type': 'take_screenshot'},
         'result': result,
       });
+      _status = AgentStatus.complete;
       onProgress?.call('Screenshot saved: ${result['filepath']}');
       return true;
     } on AgentCancelledException {

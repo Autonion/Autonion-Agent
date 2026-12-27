@@ -180,6 +180,11 @@ class _AutomationScreenState extends State<AutomationScreen> {
                         ),
                     ],
                   ),
+                  if (_automationProvider.tier != AutomationTier.accessibilityOnly)
+                    Text(
+                      _automationProvider.tier.description,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
                 ],
               ),
             ),

@@ -74,7 +74,15 @@ class FlowListPanel extends StatelessWidget {
         const Spacer(),
         // Import Flow button
         OutlinedButton.icon(
-          onPressed: () => provider.importFlow(),
+          onPressed: () => provider.importFlow(
+            onError: (message) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Import failed. $message')),
+                );
+              }
+            },
+          ),
           icon: const Icon(Icons.file_download_outlined, size: 18),
           label: const Text('Import'),
           style: OutlinedButton.styleFrom(
@@ -399,14 +407,7 @@ class _FlowCard extends StatelessWidget {
                     child: SizedBox(
                       height: 32,
                       child: FilledButton.icon(
-                        onPressed: () async {
-                          provider.openFlow(flow.id);
-                          // Small delay to ensure flow is loaded before running
-                          await Future.delayed(
-                            const Duration(milliseconds: 100),
-                          );
-                          provider.runFlow();
-                        },
+                        onPressed: () => provider.openFlow(flow.id, run: true),
                         icon: const Icon(Icons.play_arrow, size: 14),
                         label: const Text('Run', style: TextStyle(fontSize: 12)),
                         style: FilledButton.styleFrom(

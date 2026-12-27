@@ -48,6 +48,23 @@ class ConnectionsScreen extends StatelessWidget {
               ).animate().fadeIn(duration: 500.ms, delay: 100.ms),
               const SizedBox(height: 16),
 
+              Card(
+                child: SwitchListTile(
+                  secondary: const Icon(Icons.lock_outline_rounded),
+                  title: const Text('Share local AI models'),
+                  subtitle: Text(
+                    ws.shareLocalModels
+                        ? 'Paired phones can list and use local Ollama models over HTTPS while this Agent is running. Turn off to end access.'
+                        : 'Allow paired phones to use Ollama on this PC. Start Ollama locally on port 11434.',
+                  ),
+                  value: ws.shareLocalModels,
+                  onChanged: ws.tlsFingerprint == null
+                      ? null
+                      : ws.setShareLocalModels,
+                ),
+              ),
+              const SizedBox(height: 16),
+
               // ── Paired Devices ──────────────────────
               _PairedDevicesCard(
                 conn: conn,

@@ -19,8 +19,10 @@ class UIElement {
   final bool isKeyboardFocusable;
   final bool isEnabled;
   final bool isFocused;
+  final bool? isEditable;
   final bool isOffscreen;
   final String? value;
+  final String? selection;
 
   const UIElement({
     required this.id,
@@ -42,8 +44,10 @@ class UIElement {
     this.isKeyboardFocusable = false,
     this.isEnabled = true,
     this.isFocused = false,
+    this.isEditable,
     this.isOffscreen = false,
     this.value,
+    this.selection,
   });
 
   factory UIElement.fromJson(Map<String, dynamic> json) {
@@ -67,8 +71,10 @@ class UIElement {
       isKeyboardFocusable: json['isKeyboardFocusable'] as bool? ?? false,
       isEnabled: json['isEnabled'] as bool? ?? true,
       isFocused: json['isFocused'] as bool? ?? false,
+      isEditable: json['isEditable'] as bool?,
       isOffscreen: json['isOffscreen'] as bool? ?? false,
       value: json['value'] as String?,
+      selection: json['selection'] as String?,
     );
   }
 
@@ -92,33 +98,36 @@ class UIElement {
     'isKeyboardFocusable': isKeyboardFocusable,
     'isEnabled': isEnabled,
     'isFocused': isFocused,
+    if (isEditable != null) 'isEditable': isEditable,
     'isOffscreen': isOffscreen,
     'value': value,
+    if (selection != null) 'selection': selection,
   };
 
-  /// Used for prompting the LLM simply
+  /// The model sees the current scan's index. Stable identities, complete
+  /// geometry and hierarchy stay in memory for dispatch and flow recording.
   Map<String, dynamic> toPromptJson() {
     final map = <String, dynamic>{
       'index': int.parse(id.replaceAll(RegExp(r'[^0-9]'), '')),
-      if (stableId != null) 'stableId': stableId,
       'role': role,
-      'name': name,
-      'type': type,
-      if (automationId != null && automationId!.isNotEmpty)
+      if (name.isNotEmpty) 'name': name,
+      if (automationId != null &&
+          automationId!.isNotEmpty &&
+          automationId != name)
         'automationId': automationId,
-      if (className != null && className!.isNotEmpty) 'className': className,
-      if (hierarchyPath != null) 'path': hierarchyPath,
-      if (windowTitle != null && windowTitle!.isNotEmpty)
-        'windowTitle': windowTitle,
-      if (windowClassName != null && windowClassName!.isNotEmpty)
-        'windowClassName': windowClassName,
-      'bounds': boundingBox,
-      'clickable': isClickable,
-      'focusable': isKeyboardFocusable,
-      'enabled': isEnabled,
-      'focused': isFocused,
+      if (name.isEmpty || role == 'pane' || role == 'custom')
+        'bounds': boundingBox,
+      if (isEditable == true) 'editable': true,
+      if (!isEnabled) 'enabled': false,
+      if (isOffscreen) 'offscreen': true,
+      if (isFocused) 'focused': true,
+      if (selection != null) 'selection': selection,
     };
-    if (value != null && value!.isNotEmpty) map['value'] = value;
+    if (isFocused && (selection != null || isEditable == true)) {
+      map['editorText'] = value;
+    } else if (value != null && value!.isNotEmpty && value != name) {
+      map['value'] = value;
+    }
     return map;
   }
 }

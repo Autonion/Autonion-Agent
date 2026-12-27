@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Autonion Flow Regression Lab</title>
+<style>
+body{margin:0;background:#0f2536;color:#ecf8ff;font:24px system-ui}
+main{padding:8vw}output{display:block;font:36px monospace;color:#6de3c9}
+input{box-sizing:border-box;width:100%;height:35vh;font:24px monospace;padding:1em}
+</style>
+<main><h1>Flow Builder regression test</h1>
+<output></output><p>Local test area</p><input placeholder="Stop should leave this field blank"></main>
+<img id="marker" src="../assets/icons/tray_icon.png" style="position:absolute;right:0;top:0;background:black" alt="Test template">
+<script>
+document.getElementById('marker').style.width=512/devicePixelRatio+'px'
+let keys='',clicks=0,changes=0,enters=0
+const show=()=>document.querySelector('output').textContent=
+ 'Keys '+keys+' · Clicks '+clicks+' · Edits '+changes+' · Enter '+enters
+onkeydown=e=>{if(e.key==='Enter')enters++;if(/^[a-z]$/.test(e.key))keys+=e.key;show()}
+onclick=()=>{clicks++;show()}
+oninput=()=>{changes++;show()}
+show()
+</script>

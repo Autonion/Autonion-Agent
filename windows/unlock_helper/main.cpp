@@ -17,6 +17,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "prelogin_tls.h"
 
 namespace fs = std::filesystem;
 
@@ -1027,8 +1028,26 @@ bool WritePipeText(HANDLE pipe, const std::string &text) {
   return true;
 }
 
+// Only this service account owns the non-exportable key. Never advertise
+// the trust anchor through DNS-SD. A paired phone learns it from the Agent.
+const prelogin::Identity &PreloginTls() {
+  static const auto identity = [] {
+    prelogin::Identity value;
+    if (EnsureSecureCredentialDirectory()) {
+      value.Load(L"Autonion.Unlock.TLS.v1", (GetCredentialRootDir() / L"tls.cer").wstring());
+    }
+    return value;
+  }();
+  return identity;
+}
+
 std::string HandleServiceUnlockRequest(const std::string &request) {
   const std::string action = ExtractJsonString(request, "action");
+  if (action == "preloginTlsFingerprint") {
+    const auto &pin = PreloginTls().pin();
+    return MakePipeResponse(!pin.empty(), ExtractJsonString(request, "requestId"),
+                            pin.empty() ? "TLS identity unavailable" : pin, "");
+  }
   if (action == "replacePreloginTrust") {
     return ReplacePreloginTrust(request);
   }
@@ -1165,11 +1184,11 @@ std::string UtcTimestamp() {
   return buffer;
 }
 
-bool SocketSendAll(SOCKET client, const void *data, size_t length) {
+bool SocketSendAll(prelogin::Stream &client, const void *data, size_t length) {
   const char *cursor = static_cast<const char *>(data);
   while (length > 0) {
     int chunk = static_cast<int>(std::min<size_t>(length, 32768));
-    int sent = send(client, cursor, chunk, 0);
+    int sent = client.Write(cursor, chunk);
     if (sent <= 0)
       return false;
     cursor += sent;
@@ -1178,15 +1197,15 @@ bool SocketSendAll(SOCKET client, const void *data, size_t length) {
   return true;
 }
 
-bool SocketSendText(SOCKET client, const std::string &text) {
+bool SocketSendText(prelogin::Stream &client, const std::string &text) {
   return SocketSendAll(client, text.data(), text.size());
 }
 
-bool RecvExact(SOCKET client, uint8_t *data, size_t length) {
+bool RecvExact(prelogin::Stream &client, uint8_t *data, size_t length) {
   size_t offset = 0;
   while (offset < length) {
-    int received = recv(client, reinterpret_cast<char *>(data + offset),
-                        static_cast<int>(length - offset), 0);
+    int received = client.Read(reinterpret_cast<char *>(data + offset),
+                               static_cast<int>(length - offset));
     if (received <= 0) {
       if (offset != 0 || received == 0)
         WSASetLastError(WSAECONNRESET);
@@ -1232,13 +1251,13 @@ std::string WebSocketAcceptKey(const std::string &client_key) {
   return Base64Encode(digest);
 }
 
-bool ReadHttpUpgradeRequest(SOCKET client, std::string *request) {
+bool ReadHttpUpgradeRequest(prelogin::Stream &client, std::string *request) {
   if (!request)
     return false;
   request->clear();
   char buffer[1024];
   while (request->size() < 16384) {
-    int received = recv(client, buffer, sizeof(buffer), 0);
+    int received = client.Read(buffer, sizeof(buffer));
     if (received <= 0)
       return false;
     request->append(buffer, buffer + received);
@@ -1248,7 +1267,7 @@ bool ReadHttpUpgradeRequest(SOCKET client, std::string *request) {
   return false;
 }
 
-bool SendWebSocketFrame(SOCKET client, uint8_t opcode,
+bool SendWebSocketFrame(prelogin::Stream &client, uint8_t opcode,
                         const std::string &payload) {
   std::vector<uint8_t> frame;
   frame.reserve(payload.size() + 14);
@@ -1270,11 +1289,11 @@ bool SendWebSocketFrame(SOCKET client, uint8_t opcode,
   return SocketSendAll(client, frame.data(), frame.size());
 }
 
-bool SendWebSocketText(SOCKET client, const std::string &payload) {
+bool SendWebSocketText(prelogin::Stream &client, const std::string &payload) {
   return SendWebSocketFrame(client, 0x1, payload);
 }
 
-bool ReceiveWebSocketText(SOCKET client, std::string *message,
+bool ReceiveWebSocketText(prelogin::Stream &client, std::string *message,
                           ULONGLONG *last_activity = nullptr) {
   if (!message)
     return false;
@@ -1352,7 +1371,7 @@ bool ReceiveWebSocketText(SOCKET client, std::string *message,
   }
 }
 
-bool CompleteWebSocketHandshake(SOCKET client, const std::string &request) {
+bool CompleteWebSocketHandshake(prelogin::Stream &client, const std::string &request) {
   if (request.rfind("GET /automation ", 0) != 0 &&
       request.rfind("GET /automation?", 0) != 0) {
     SocketSendText(client,
@@ -1412,7 +1431,7 @@ std::string FlowListResponseJson(const std::string &transaction_id) {
   return json.str();
 }
 
-void SendFlowWebSocketResponse(SOCKET client, const std::string &transaction_id,
+void SendFlowWebSocketResponse(prelogin::Stream &client, const std::string &transaction_id,
                                const std::string &flow_id,
                                const std::string &status,
                                const std::string &message, int step = -1,
@@ -1438,8 +1457,9 @@ std::string MakePreloginRequestId() {
          std::to_string(GetTickCount64());
 }
 
-bool TriggerPreloginUnlockFlow(SOCKET client, const std::string &transaction_id,
-                               const std::string &flow_id) {
+using UnlockRequestHandler = std::string (*)(const std::string &);
+bool TriggerPreloginUnlockFlow(prelogin::Stream &client, const std::string &transaction_id,
+                               const std::string &flow_id, UnlockRequestHandler unlock) {
   std::string password;
   std::string flow_name;
   std::string node_id;
@@ -1463,7 +1483,7 @@ bool TriggerPreloginUnlockFlow(SOCKET client, const std::string &transaction_id,
           << "\"nodeId\":\"" << JsonEscape(node_id) << "\","
           << "\"passwordB64\":\"" << JsonEscape(password_b64) << "\"}";
 
-  const std::string response = HandleServiceUnlockRequest(request.str());
+  const std::string response = unlock(request.str());
   if (ExtractJsonBool(response, "success")) {
     SendFlowWebSocketResponse(client, transaction_id, flow_id, "completed",
                               "Desktop unlocked successfully", 1, 1, true);
@@ -1478,7 +1498,8 @@ bool TriggerPreloginUnlockFlow(SOCKET client, const std::string &transaction_id,
   return false;
 }
 
-void HandlePreloginWebSocketMessage(SOCKET client, const std::string &message) {
+void HandlePreloginWebSocketMessage(prelogin::Stream &client, const std::string &message,
+                                   UnlockRequestHandler unlock) {
   const std::string type = ExtractJsonString(message, "type");
   const std::string transaction_id =
       ExtractJsonString(message, "transactionId");
@@ -1503,7 +1524,7 @@ void HandlePreloginWebSocketMessage(SOCKET client, const std::string &message) {
                                 "No flowId provided", 0, 1, true);
       return;
     }
-    TriggerPreloginUnlockFlow(client, transaction_id, flow_id);
+    TriggerPreloginUnlockFlow(client, transaction_id, flow_id, unlock);
     return;
   }
 }
@@ -1511,17 +1532,20 @@ void HandlePreloginWebSocketMessage(SOCKET client, const std::string &message) {
 using SessionUnlockedQuery = bool (*)();
 
 void HandlePreloginClient(
-    SOCKET client, HANDLE stop_event,
-    SessionUnlockedQuery is_unlocked = IsConsoleSessionUnlocked) {
+    SOCKET socket, HANDLE stop_event,
+    SessionUnlockedQuery is_unlocked = IsConsoleSessionUnlocked,
+    const prelogin::Identity &identity = PreloginTls(),
+    UnlockRequestHandler unlock = HandleServiceUnlockRequest) {
   DWORD timeout_ms = 1000;
-  setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
              reinterpret_cast<const char *>(&timeout_ms), sizeof(timeout_ms));
   DWORD send_timeout_ms = 5000;
-  setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
+  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
              reinterpret_cast<const char *>(&send_timeout_ms),
              sizeof(send_timeout_ms));
   std::string request;
-  if (!ReadHttpUpgradeRequest(client, &request) ||
+  prelogin::Stream client(socket);
+  if (!client.Accept(identity) || !ReadHttpUpgradeRequest(client, &request) ||
       !CompleteWebSocketHandshake(client, request))
     return;
 
@@ -1569,8 +1593,8 @@ void HandlePreloginClient(
       authenticated = true;
       std::ostringstream ack;
       ack << "{\"type\":\"auth_result\",\"status\":\"authenticated\","
-          << "\"agent\":\"autonion-prelogin\",\"version\":\"2.0.6\","
-             "\"prelogin\":true,"
+          << "\"agent\":\"autonion-prelogin\",\"version\":\"2.1.0\","
+             "\"prelogin\":true,\"min_companion_version\":\"1.2.0\","
           << "\"agent_id\":\"" << JsonEscape(agent_id) << "\","
           << "\"agent_name\":\"" << JsonEscape(agent_name) << "\"}";
       if (!SendWebSocketText(client, ack.str()))
@@ -1584,7 +1608,7 @@ void HandlePreloginClient(
           client, "{\"type\":\"auth_result\",\"status\":\"pairing_revoked\"}");
       break;
     }
-    HandlePreloginWebSocketMessage(client, message);
+    HandlePreloginWebSocketMessage(client, message, unlock);
   }
   companion_secret.assign(companion_secret.size(), '\0');
 }
@@ -1937,7 +1961,8 @@ BuildMdnsResponse(const std::vector<std::string> &question_names,
                  {
                      "agent=autonion-prelogin",
                      "prelogin=true",
-                     "version=2.0.6",
+                     "transport=wss",
+                     "version=2.1.0",
                      "device_name=" + identity.device_name,
                      "device_id=" + identity.device_id,
                      "platform=windows",
@@ -2356,7 +2381,7 @@ HANDLE CreateUnlockPipe() {
 
   HANDLE pipe = CreateNamedPipeW(
       kPipeName, PIPE_ACCESS_DUPLEX,
-      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, kPipeBufferSize,
+      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, kPipeBufferSize,
       kPipeBufferSize, 0, security_attributes_ptr);
 
   if (security_descriptor)

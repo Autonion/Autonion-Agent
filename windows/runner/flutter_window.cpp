@@ -1,5 +1,8 @@
 #include "flutter_window.h"
 
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -57,6 +60,32 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Only the confirmed Restart Manager request should bypass minimize-to-tray.
+  // A query may be cancelled and normal logoff/shutdown has its own lifecycle.
+  if (message == WM_QUERYENDSESSION && (lparam & ENDSESSION_CLOSEAPP)) {
+    return TRUE;
+  }
+  if (message == WM_ENDSESSION && (lparam & ENDSESSION_CLOSEAPP)) {
+    if (wparam && !quitting_for_update_) {
+      quitting_for_update_ = true;
+      if (popup_menu_active_) {
+        ::EndMenu();
+      }
+      if (flutter_controller_) {
+        flutter::MethodChannel<> installer(
+            flutter_controller_->engine()->messenger(), "autonion/installer",
+            &flutter::StandardMethodCodec::GetInstance());
+        installer.InvokeMethod("quitForUpdate", nullptr);
+      } else {
+        ::PostQuitMessage(0);
+      }
+    }
+    return 0;
+  }
+  if (message == WM_CLOSE && quitting_for_update_) {
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -68,6 +97,23 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_ENTERMENULOOP:
+      popup_menu_active_ = wparam != 0;
+      break;
+    case WM_ACTIVATE:
+      // Windows can leave a tray menu up when its hidden owner loses focus.
+      if (popup_menu_active_ && LOWORD(wparam) == WA_INACTIVE) {
+        ::EndMenu();
+      }
+      break;
+    case WM_EXITMENULOOP:
+      popup_menu_active_ = false;
+      if (wparam) {
+        // TrackPopupMenu needs a queued message on dismissal so the next
+        // notification-area menu doesn't immediately close.
+        ::PostMessage(hwnd, WM_NULL, 0, 0);
+      }
+      break;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

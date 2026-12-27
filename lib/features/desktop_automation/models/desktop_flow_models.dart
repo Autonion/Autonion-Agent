@@ -153,7 +153,10 @@ enum UITargetMode {
   uiaAttribute,
 
   /// Match by the stable ID derived from the accessibility tree.
-  stableId;
+  stableId,
+
+  /// Explicit browser connection, tab, frame, and CSS selector.
+  browserDom;
 
   String get displayName {
     switch (this) {
@@ -163,6 +166,8 @@ enum UITargetMode {
         return 'UI Attribute Match';
       case UITargetMode.stableId:
         return 'Stable Element ID';
+      case UITargetMode.browserDom:
+        return 'Browser DOM';
     }
   }
 }
@@ -206,6 +211,7 @@ enum FlowTriggerType {
 /// to target specific on-screen elements.
 class UITargetSelector {
   final UITargetMode mode;
+  final Map<String, dynamic>? browser;
 
   // ── Coordinate mode ──
   final double? x;
@@ -226,14 +232,15 @@ class UITargetSelector {
   // ── UIA Attribute mode — disambiguation hints ──
   // Saved from the originally-picked element to disambiguate
   // when multiple elements share the same attributes.
-  final double? hintX;      // Center X of originally-picked element
-  final double? hintY;      // Center Y of originally-picked element
-  final double? hintWidth;  // Width of originally-picked element
+  final double? hintX; // Center X of originally-picked element
+  final double? hintY; // Center Y of originally-picked element
+  final double? hintWidth; // Width of originally-picked element
   final double? hintHeight; // Height of originally-picked element
-  final String? hintValue;  // Text/value of originally-picked element
+  final String? hintValue; // Text/value of originally-picked element
 
   const UITargetSelector({
     required this.mode,
+    this.browser,
     this.x,
     this.y,
     this.width,
@@ -299,11 +306,38 @@ class UITargetSelector {
     hintValue: hintValue,
   );
 
+  bool get isDesktopSelector => switch (mode) {
+    UITargetMode.uiaAttribute => hasAnyAttribute,
+    UITargetMode.stableId => stableId?.trim().isNotEmpty == true,
+    UITargetMode.coordinate =>
+      x?.isFinite == true && y?.isFinite == true && hasValidDimensions,
+    UITargetMode.browserDom => false,
+  };
+
   factory UITargetSelector.fromJson(Map<String, dynamic> json) {
     return UITargetSelector(
+      browser: json['browser'] == null
+          ? null
+          : Map<String, dynamic>.from(json['browser'] as Map),
       mode: UITargetMode.values.firstWhere(
         (m) => m.name == json['mode'],
-        orElse: () => UITargetMode.coordinate,
+        orElse: () {
+          if (!json.containsKey('mode') &&
+              json['x'] is num &&
+              json['y'] is num &&
+              ![
+                'browser',
+                'stableId',
+                'name',
+                'automationId',
+                'className',
+                'role',
+                'controlType',
+              ].any((k) => json[k] != null)) {
+            return UITargetMode.coordinate;
+          }
+          throw FormatException('Unsupported target mode "${json['mode']}".');
+        },
       ),
       x: _asDouble(json['x']),
       y: _asDouble(json['y']),
@@ -325,6 +359,7 @@ class UITargetSelector {
 
   Map<String, dynamic> toJson() => {
     'mode': mode.name,
+    if (browser != null) 'browser': browser,
     if (x != null) 'x': x,
     if (y != null) 'y': y,
     if (width != null) 'width': width,
@@ -345,8 +380,11 @@ class UITargetSelector {
   /// User-readable summary for display in node cards.
   String get summary {
     switch (mode) {
+      case UITargetMode.browserDom:
+        return '${browser?['title'] ?? 'Browser'}: ${browser?['selector'] ?? '(pick element)'}';
       case UITargetMode.coordinate:
-        if ((width ?? 0) > 0 && (height ?? 0) > 0) {
+        if (!hasValidDimensions) return 'Invalid area size';
+        if (hasRegion) {
           return 'Area (${x?.toInt()}, ${y?.toInt()}) ${width!.toInt()}x${height!.toInt()}';
         }
         return 'Point (${x?.toInt()}, ${y?.toInt()})';
@@ -373,21 +411,29 @@ class UITargetSelector {
     return null;
   }
 
-  bool get hasRegion => (width ?? 0) > 0 && (height ?? 0) > 0;
+  bool get hasRegion =>
+      width?.isFinite == true &&
+      height?.isFinite == true &&
+      width! > 0 &&
+      height! > 0;
+
+  bool get hasValidDimensions =>
+      hasRegion || ((width ?? 0) == 0 && (height ?? 0) == 0);
 
   /// Whether at least one UIA attribute is set for matching.
-  bool get hasAnyAttribute =>
-      (name != null && name!.isNotEmpty) ||
-      (role != null && role!.isNotEmpty) ||
-      (automationId != null && automationId!.isNotEmpty) ||
-      (className != null && className!.isNotEmpty) ||
-      (controlType != null && controlType!.isNotEmpty);
+  bool get hasAnyAttribute => [
+    name,
+    role,
+    automationId,
+    className,
+    controlType,
+  ].any((value) => value?.trim().isNotEmpty == true);
 
   /// Whether disambiguation hint position data is available.
   bool get hasHint => hintX != null && hintY != null;
 
-  double? get centerX => x == null ? null : x! + ((width ?? 0) / 2);
-  double? get centerY => y == null ? null : y! + ((height ?? 0) / 2);
+  double? get centerX => x == null ? null : x! + (hasRegion ? width! / 2 : 0);
+  double? get centerY => y == null ? null : y! + (hasRegion ? height! / 2 : 0);
 }
 
 // -------------------------------------------------------------------
@@ -429,7 +475,13 @@ class KeyboardNodeConfig {
           [],
       action: KeyboardActionType.values.firstWhere(
         (a) => a.name == json['action'],
-        orElse: () => KeyboardActionType.press,
+        orElse: () {
+          // Only legacy files without the action property default to Press.
+          if (!json.containsKey('action')) return KeyboardActionType.press;
+          throw FormatException(
+            'Unsupported keyboard action "${json['action']}".',
+          );
+        },
       ),
       holdDurationMs: json['holdDurationMs'] as int?,
       repeatCount: json['repeatCount'] as int? ?? 1,
@@ -539,6 +591,14 @@ enum DataIteratorItemMode {
 /// Defines how to iterate through child elements of a UIA container
 /// (list, grid, table, etc.) discovered via the accessibility tree.
 class DataIteratorConfig {
+  /// CSS overrides relative to the selected DOM container/record.
+  final String rowSelector;
+  final String columnSelector;
+  final String fieldNames;
+
+  /// Combine consecutive flat items into a record (e.g. first/last/email).
+  final int groupSize;
+
   /// How to sort/order the discovered child elements.
   final IterationDirection direction;
 
@@ -568,6 +628,10 @@ class DataIteratorConfig {
   final String? childClassNameFilter;
 
   const DataIteratorConfig({
+    this.rowSelector = '',
+    this.columnSelector = '',
+    this.fieldNames = '',
+    this.groupSize = 1,
     this.direction = IterationDirection.vertical,
     this.itemMode = DataIteratorItemMode.auto,
     this.contextVariableName = 'current_item',
@@ -580,13 +644,29 @@ class DataIteratorConfig {
 
   factory DataIteratorConfig.fromJson(Map<String, dynamic> json) {
     return DataIteratorConfig(
+      rowSelector: json['rowSelector'] as String? ?? '',
+      columnSelector: json['columnSelector'] as String? ?? '',
+      fieldNames: json['fieldNames'] as String? ?? '',
+      groupSize: json['groupSize'] as int? ?? 1,
       direction: IterationDirection.values.firstWhere(
         (d) => d.name == json['direction'],
-        orElse: () => IterationDirection.vertical,
+        orElse: () {
+          if (!json.containsKey('direction')) {
+            return IterationDirection.vertical;
+          }
+          throw FormatException(
+            'Unsupported iterator direction "${json['direction']}".',
+          );
+        },
       ),
       itemMode: DataIteratorItemMode.values.firstWhere(
         (m) => m.name == json['itemMode'],
-        orElse: () => DataIteratorItemMode.auto,
+        orElse: () {
+          if (!json.containsKey('itemMode')) return DataIteratorItemMode.auto;
+          throw FormatException(
+            'Unsupported iterator item mode "${json['itemMode']}".',
+          );
+        },
       ),
       contextVariableName:
           json['contextVariableName'] as String? ?? 'current_item',
@@ -599,6 +679,10 @@ class DataIteratorConfig {
   }
 
   Map<String, dynamic> toJson() => {
+    'rowSelector': rowSelector,
+    'columnSelector': columnSelector,
+    'fieldNames': fieldNames,
+    'groupSize': groupSize,
     'direction': direction.name,
     'itemMode': itemMode.name,
     'contextVariableName': contextVariableName,
@@ -612,6 +696,9 @@ class DataIteratorConfig {
   };
 
   /// User-readable summary, e.g. "Vertical, click each, 500ms".
+  DataIteratorConfig copyWith(Map<String, dynamic> changes) =>
+      DataIteratorConfig.fromJson({...toJson(), ...changes});
+
   String get summary {
     final parts = <String>[direction.displayName, itemMode.displayName];
     if (clickEachItem) parts.add('click each');
@@ -651,6 +738,9 @@ class FlowTrigger {
 
   /// Whether this trigger is currently active.
   final bool enabled;
+  // Old builds persisted enabled=true for inert settings. Require local consent.
+  final bool armed;
+  bool get automatic => type != FlowTriggerType.manual && enabled && armed;
 
   const FlowTrigger({
     required this.type,
@@ -658,6 +748,7 @@ class FlowTrigger {
     this.elementMatch,
     this.scheduleIntervalMs,
     this.enabled = true,
+    this.armed = false,
   });
 
   /// Default: manual trigger.
@@ -666,6 +757,7 @@ class FlowTrigger {
       hotkeyCombo = null,
       elementMatch = null,
       scheduleIntervalMs = null,
+      armed = false,
       enabled = true;
 
   factory FlowTrigger.fromJson(Map<String, dynamic> json) {
@@ -682,6 +774,7 @@ class FlowTrigger {
           : null,
       scheduleIntervalMs: json['scheduleIntervalMs'] as int?,
       enabled: json['enabled'] as bool? ?? true,
+      armed: json['armed'] == true,
     );
   }
 
@@ -691,10 +784,14 @@ class FlowTrigger {
     if (elementMatch != null) 'elementMatch': elementMatch!.toJson(),
     if (scheduleIntervalMs != null) 'scheduleIntervalMs': scheduleIntervalMs,
     'enabled': enabled,
+    if (armed) 'armed': true,
   };
 
   /// User-readable summary for the UI.
-  String get summary {
+  String get summary => type == FlowTriggerType.manual || automatic
+      ? _summary
+      : 'Off · $_summary';
+  String get _summary {
     switch (type) {
       case FlowTriggerType.manual:
         return 'Manual';
@@ -716,8 +813,10 @@ class FlowTrigger {
     UITargetSelector? elementMatch,
     int? scheduleIntervalMs,
     bool? enabled,
+    bool? armed,
   }) {
     return FlowTrigger(
+      armed: armed ?? this.armed,
       type: type ?? this.type,
       hotkeyCombo: hotkeyCombo ?? this.hotkeyCombo,
       elementMatch: elementMatch ?? this.elementMatch,
@@ -730,6 +829,79 @@ class FlowTrigger {
 // ═══════════════════════════════════════════════════════════════════
 //  FLOW NODE
 // ═══════════════════════════════════════════════════════════════════
+
+/// Screen points defining a scroll's direction, distance, and target midpoint.
+/// Coordinates are absolute desktop pixels, including negative monitor origins.
+class ScrollPath {
+  final double startX;
+  final double startY;
+  final double endX;
+  final double endY;
+
+  /// Native window/panel identity captured by the picker. The desktop worker
+  /// resolves this binding before input; screen coordinates remain a legacy
+  /// fallback for paths saved before target binding was available.
+  final Map<String, dynamic>? targetBinding;
+
+  const ScrollPath({
+    required this.startX,
+    required this.startY,
+    required this.endX,
+    required this.endY,
+    this.targetBinding,
+  });
+
+  factory ScrollPath.fromJson(Map<String, dynamic> json) => ScrollPath(
+    startX: (json['startX'] as num).toDouble(),
+    startY: (json['startY'] as num).toDouble(),
+    endX: (json['endX'] as num).toDouble(),
+    endY: (json['endY'] as num).toDouble(),
+    targetBinding: json['targetBinding'] is Map
+        ? Map<String, dynamic>.from(json['targetBinding'] as Map)
+        : null,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'startX': startX,
+    'startY': startY,
+    'endX': endX,
+    'endY': endY,
+    if (targetBinding != null) 'targetBinding': targetBinding,
+  };
+
+  bool get isValid =>
+      [startX, startY, endX, endY].every((value) => value.isFinite) &&
+      (startX != endX || startY != endY);
+
+  double get centerX => (startX + endX) / 2;
+  double get centerY => (startY + endY) / 2;
+
+  /// Travel along the dominant axis, in physical desktop pixels.
+  double get distance {
+    final dx = (endX - startX).abs();
+    final dy = (endY - startY).abs();
+    return dx > dy ? dx : dy;
+  }
+
+  /// Diagonal arrows use the dominant axis; ties use the vertical axis.
+  String get direction {
+    if (!isValid) {
+      throw StateError('Scroll Start and End must be different points.');
+    }
+    final dx = endX - startX;
+    final dy = endY - startY;
+    if (dx.abs() > dy.abs()) return dx > 0 ? 'right' : 'left';
+    return dy > 0 ? 'down' : 'up';
+  }
+
+  ScrollPath get reversed => ScrollPath(
+    startX: endX,
+    startY: endY,
+    endX: startX,
+    endY: startY,
+    targetBinding: targetBinding,
+  );
+}
 
 /// A single node in a Desktop flow graph.
 ///
@@ -753,11 +925,17 @@ class DesktopFlowNode {
   /// how to locate the target element.
   UITargetSelector? target;
 
+  /// Native button for single and double clicks. Right Click is explicit.
+  String clickButton;
+
   /// For typeText: the text to type.
   String? text;
 
   /// For typeText: first try to focus an editable UIA field automatically.
   bool autoDetectInput;
+
+  /// Existing Type Text nodes replace text. Recorded actions may insert instead.
+  bool replaceText;
 
   /// For typeText: action to perform after text entry (e.g. 'enter', 'tab').
   /// Null or 'none' means no action.
@@ -773,14 +951,47 @@ class DesktopFlowNode {
   /// For delay: wait duration in milliseconds.
   int? delayMs;
 
-  /// For scroll: direction ("up" or "down") and amount.
+  /// For scroll: wheel direction, click count, and optional screen points.
   String? scrollDirection;
   int? scrollAmount;
+  ScrollPath? scrollPath;
+
+  /// 'screen' reuses absolute points in any app. 'recordedApp' restores the
+  /// captured window and rebases the points when that window has moved.
+  String scrollTargetScope;
+
+  /// Wheel input is the safe default; measured distance is opt-in.
+  String scrollMode;
+
+  /// Explicit CSS pixels for browser targets; approximate visible travel for
+  /// native targets. For arrows this applies only with a custom distance source.
+  double? scrollDistance;
+
+  /// 'arrow' preserves the amount of existing Start/End flows even when they
+  /// contain a stale fallback scrollDistance. 'custom' overrides arrow length.
+  /// Browser DOM and saved non-arrow targets always use scrollDistance.
+  String scrollDistanceSource;
+
+  double get effectiveScrollDistance {
+    if (target?.mode != UITargetMode.browserDom &&
+        scrollDistanceSource != 'custom' &&
+        scrollPath != null) {
+      return scrollPath!.distance;
+    }
+    return scrollDistance ?? 500;
+  }
 
   /// For swipe: direction, distance (px), duration (ms), and optional start/end.
+  String swipeExecution;
+  bool get usesBrowserSwipe =>
+      swipeExecution == 'browser' ||
+      (swipeExecution == 'auto' && target?.mode == UITargetMode.browserDom);
+  String swipeMode;
   String? swipeDirection;
   int? swipeDistance;
   int? swipeDuration;
+  String? swipeButton;
+  List<Map<String, double>>? swipePath;
   int? swipeStartX;
   int? swipeStartY;
   int? swipeEndX;
@@ -788,6 +999,9 @@ class DesktopFlowNode {
 
   /// For repeat: number of iterations.
   int? repeatCount;
+
+  /// Explicit opt-in. Invalid or missing counts never imply endless execution.
+  bool repeatUntilStopped;
 
   /// For conditional: the attribute/value to check.
   /// If the configured condition is true, follow the "true" edge;
@@ -842,8 +1056,10 @@ class DesktopFlowNode {
     this.y = 0,
     this.onFailureEdgeId,
     this.target,
+    this.clickButton = 'left',
     this.text,
     this.autoDetectInput = true,
+    this.replaceText = true,
     this.postAction,
     this.keyboardConfig,
     this.appName,
@@ -851,14 +1067,24 @@ class DesktopFlowNode {
     this.delayMs,
     this.scrollDirection,
     this.scrollAmount,
+    this.scrollPath,
+    this.scrollMode = 'wheel',
+    this.scrollDistance,
+    this.scrollDistanceSource = 'arrow',
+    this.scrollTargetScope = 'screen',
+    this.swipeExecution = 'auto',
+    this.swipeMode = 'drag',
     this.swipeDirection,
     this.swipeDistance,
     this.swipeDuration,
+    this.swipeButton,
+    this.swipePath,
     this.swipeStartX,
     this.swipeStartY,
     this.swipeEndX,
     this.swipeEndY,
     this.repeatCount,
+    this.repeatUntilStopped = false,
     this.conditionOperator,
     this.conditionAttribute,
     this.conditionValue,
@@ -878,12 +1104,154 @@ class DesktopFlowNode {
     this.settleDelayMs,
   }) : id = id ?? const Uuid().v4();
 
+  static List<Map<String, double>>? parseDragPath(dynamic value) {
+    if (value == null) return null;
+    if (value is! List || value.length < 2) {
+      throw const FormatException('A recorded drag needs at least two points.');
+    }
+    return value.map((point) {
+      final x = _asDouble(
+        point is Map
+            ? point['x']
+            : point is List && point.length >= 2
+            ? point[0]
+            : null,
+      );
+      final y = _asDouble(
+        point is Map
+            ? point['y']
+            : point is List && point.length >= 2
+            ? point[1]
+            : null,
+      );
+      if (x == null || y == null || !x.isFinite || !y.isFinite) {
+        throw const FormatException('Invalid recorded drag point.');
+      }
+      return {'x': x, 'y': y};
+    }).toList();
+  }
+
+  static const postActionOptions = {
+    'none': 'None',
+    'enter': 'Press Enter',
+    'tab': 'Press Tab',
+    'escape': 'Press Escape',
+  };
+
+  String get effectivePostAction =>
+      postAction?.trim().isNotEmpty == true ? postAction! : 'none';
+
+  static const conditionOptions = {
+    'element_exists': 'Target exists',
+    'element_missing': 'Target missing',
+    'name_contains': 'Name contains',
+    'name_equals': 'Name equals',
+    'value_contains': 'Value contains',
+    'value_equals': 'Value equals',
+    'role_equals': 'Role equals',
+    'class_contains': 'Class contains',
+    'enabled': 'Enabled',
+    'focused': 'Focused',
+  };
+  static const detectOptions = {
+    'click_first': 'Click first match',
+    'count': 'Count matches',
+    'extract_text': 'Extract text',
+    'wait_until_visible': 'Wait until visible',
+  };
+
+  String get effectiveCondition =>
+      conditionOperator ?? conditionAttribute ?? 'element_exists';
+
+  /// Keep drafts editable even when an older or newer file contains a setting
+  /// the current runner cannot interpret.
+  String? get configurationError {
+    for (final selector in [target, containerTarget]) {
+      if (selector != null &&
+          selector.mode == UITargetMode.coordinate &&
+          !selector.hasValidDimensions) {
+        return 'Enter a positive width and height, or use zero for both to select a point.';
+      }
+    }
+    switch (nodeType) {
+      case DesktopFlowNodeType.click:
+      case DesktopFlowNodeType.doubleClick:
+        if (!const {'left', 'middle', 'right'}.contains(clickButton)) {
+          return 'Unsupported click button "$clickButton".';
+        }
+        if (target?.mode == UITargetMode.browserDom && clickButton != 'left') {
+          return 'Browser clicks require the left button. Use Right Click for context menus.';
+        }
+      case DesktopFlowNodeType.visualTrigger:
+        final threshold = matchThreshold ?? 0.8;
+        if (!threshold.isFinite || threshold < 0.5 || threshold > 1) {
+          return 'Choose a visual match threshold from 50% to 100%.';
+        }
+        if (!const {
+          'click',
+          'right_click',
+          'double_click',
+          'wait',
+          'assert_exists',
+        }.contains(visualAction ?? 'click')) {
+          return 'Unsupported visual action "$visualAction".';
+        }
+        final region = [
+          searchRegionX,
+          searchRegionY,
+          searchRegionWidth,
+          searchRegionHeight,
+        ];
+        if (region.any((v) => v != null) &&
+            (region.contains(null) ||
+                searchRegionWidth! <= 0 ||
+                searchRegionHeight! <= 0)) {
+          return 'Choose a complete visual search region with a positive width and height.';
+        }
+      case DesktopFlowNodeType.typeText:
+        if (target?.mode == UITargetMode.uiaAttribute &&
+            !target!.hasAnyAttribute) {
+          return 'No target attributes configured. Choose an editable field.';
+        }
+        if (text == null || text!.isEmpty) {
+          return 'Enter text before running Type Text. Use a Keyboard node to send a key alone.';
+        }
+        if (!postActionOptions.containsKey(effectivePostAction)) {
+          return 'Unsupported post action "$postAction".';
+        }
+      case DesktopFlowNodeType.conditional:
+        final op = effectiveCondition;
+        if (!conditionOptions.containsKey(op)) {
+          return 'Unsupported condition operator "$op".';
+        }
+        if (op.endsWith('_contains') && (conditionValue ?? '').trim().isEmpty) {
+          return 'Enter a nonempty comparison value for ${conditionOptions[op]}.';
+        }
+      case DesktopFlowNodeType.uiDetect:
+        if (!detectOptions.containsKey(detectAction ?? 'click_first')) {
+          return 'Unsupported UI Detect action "$detectAction".';
+        }
+        if (target?.isDesktopSelector != true) {
+          return 'UI Detect requires a desktop target with coordinates, attributes or a stable ID.';
+        }
+      case DesktopFlowNodeType.delay:
+        if ((delayMs ?? 1000) < 0) {
+          return 'Delay must be a whole number of milliseconds, zero or greater.';
+        }
+      default:
+        break;
+    }
+    return null;
+  }
+
   factory DesktopFlowNode.fromJson(Map<String, dynamic> json) {
     return DesktopFlowNode(
       id: json['id'] as String,
       nodeType: DesktopFlowNodeType.values.firstWhere(
         (t) => t.name == json['nodeType'],
-        orElse: () => DesktopFlowNodeType.done,
+        orElse: () => throw FormatException(
+          'Unsupported node type "${json['nodeType']}" at node "${json['id']}". Update Autonion or correct the flow before importing.',
+        ),
       ),
       label: json['label'] as String? ?? '',
       x: _asDouble(json['x']) ?? 0,
@@ -892,8 +1260,10 @@ class DesktopFlowNode {
       target: json['target'] != null
           ? UITargetSelector.fromJson(json['target'] as Map<String, dynamic>)
           : null,
+      clickButton: json['clickButton'] as String? ?? 'left',
       text: json['text'] as String?,
       autoDetectInput: json['autoDetectInput'] as bool? ?? true,
+      replaceText: json['replaceText'] as bool? ?? true,
       postAction: json['postAction'] as String?,
       keyboardConfig: json['keyboardConfig'] != null
           ? KeyboardNodeConfig.fromJson(
@@ -904,20 +1274,36 @@ class DesktopFlowNode {
       appPath: json['appPath'] as String?,
       delayMs: json['delayMs'] as int?,
       scrollDirection: json['scrollDirection'] as String?,
-      scrollAmount: json['scrollAmount'] as int?,
+      scrollAmount: _readScrollAmount(json),
+      scrollMode: json['scrollMode'] as String? ?? 'wheel',
+      scrollDistance: (json['scrollDistance'] as num?)?.toDouble(),
+      scrollDistanceSource: json['scrollDistanceSource'] as String? ?? 'arrow',
+      scrollTargetScope:
+          json['scrollTargetScope'] as String? ??
+          ((json['scrollPath'] as Map?)?['targetBinding'] != null
+              ? 'recordedApp'
+              : 'screen'),
+      scrollPath: json['scrollPath'] != null
+          ? ScrollPath.fromJson(json['scrollPath'] as Map<String, dynamic>)
+          : null,
+      swipeExecution: json['swipeExecution'] as String? ?? 'auto',
+      swipeMode: json['swipeMode'] as String? ?? 'drag',
       swipeDirection: json['swipeDirection'] as String?,
       swipeDistance: json['swipeDistance'] as int?,
       swipeDuration: json['swipeDuration'] as int?,
+      swipeButton: json['swipeButton'] as String?,
+      swipePath: parseDragPath(json['swipePath']),
       swipeStartX: json['swipeStartX'] as int?,
       swipeStartY: json['swipeStartY'] as int?,
       swipeEndX: json['swipeEndX'] as int?,
       swipeEndY: json['swipeEndY'] as int?,
       repeatCount: json['repeatCount'] as int?,
+      repeatUntilStopped: json['repeatUntilStopped'] == true,
       conditionOperator: json['conditionOperator'] as String?,
       conditionAttribute: json['conditionAttribute'] as String?,
       conditionValue: json['conditionValue'] as String?,
       templateImagePath: json['templateImagePath'] as String?,
-      matchThreshold: _asDouble(json['matchThreshold']),
+      matchThreshold: (json['matchThreshold'] as num?)?.toDouble(),
       searchRegionX: json['searchRegionX'] as int?,
       searchRegionY: json['searchRegionY'] as int?,
       searchRegionWidth: json['searchRegionWidth'] as int?,
@@ -929,11 +1315,13 @@ class DesktopFlowNode {
       unlockMethod: json['unlockMethod'] as String?,
       containerTarget: json['containerTarget'] != null
           ? UITargetSelector.fromJson(
-              json['containerTarget'] as Map<String, dynamic>)
+              json['containerTarget'] as Map<String, dynamic>,
+            )
           : null,
       dataIteratorConfig: json['dataIteratorConfig'] != null
           ? DataIteratorConfig.fromJson(
-              json['dataIteratorConfig'] as Map<String, dynamic>)
+              json['dataIteratorConfig'] as Map<String, dynamic>,
+            )
           : null,
       settleDelayMs: json['settleDelayMs'] as int?,
     );
@@ -947,23 +1335,37 @@ class DesktopFlowNode {
     'y': y,
     if (onFailureEdgeId != null) 'onFailureEdgeId': onFailureEdgeId,
     if (target != null) 'target': target!.toJson(),
+    if (clickButton != 'left') 'clickButton': clickButton,
     if (text != null) 'text': text,
     if (!autoDetectInput) 'autoDetectInput': autoDetectInput,
-    if (postAction != null && postAction != 'none') 'postAction': postAction,
+    if (!replaceText) 'replaceText': false,
+    if (effectivePostAction != 'none') 'postAction': effectivePostAction,
     if (keyboardConfig != null) 'keyboardConfig': keyboardConfig!.toJson(),
     if (appName != null) 'appName': appName,
     if (appPath != null) 'appPath': appPath,
     if (delayMs != null) 'delayMs': delayMs,
     if (scrollDirection != null) 'scrollDirection': scrollDirection,
     if (scrollAmount != null) 'scrollAmount': scrollAmount,
+    if (scrollAmount != null) 'scrollAmountUnit': 'clicks',
+    if (scrollPath != null) 'scrollPath': scrollPath!.toJson(),
+    if (nodeType == DesktopFlowNodeType.scroll) 'scrollMode': scrollMode,
+    if (scrollDistance != null) 'scrollDistance': scrollDistance,
+    if (nodeType == DesktopFlowNodeType.scroll)
+      'scrollDistanceSource': scrollDistanceSource,
+    'scrollTargetScope': scrollTargetScope,
+    if (nodeType == DesktopFlowNodeType.swipe) 'swipeExecution': swipeExecution,
+    if (nodeType == DesktopFlowNodeType.swipe) 'swipeMode': swipeMode,
     if (swipeDirection != null) 'swipeDirection': swipeDirection,
     if (swipeDistance != null) 'swipeDistance': swipeDistance,
     if (swipeDuration != null) 'swipeDuration': swipeDuration,
+    if (swipeButton != null) 'swipeButton': swipeButton,
+    if (swipePath != null) 'swipePath': swipePath,
     if (swipeStartX != null) 'swipeStartX': swipeStartX,
     if (swipeStartY != null) 'swipeStartY': swipeStartY,
     if (swipeEndX != null) 'swipeEndX': swipeEndX,
     if (swipeEndY != null) 'swipeEndY': swipeEndY,
     if (repeatCount != null) 'repeatCount': repeatCount,
+    if (repeatUntilStopped) 'repeatUntilStopped': true,
     if (conditionOperator != null) 'conditionOperator': conditionOperator,
     if (conditionAttribute != null) 'conditionAttribute': conditionAttribute,
     if (conditionValue != null) 'conditionValue': conditionValue,
@@ -992,14 +1394,18 @@ class DesktopFlowNode {
       case DesktopFlowNodeType.click:
       case DesktopFlowNodeType.doubleClick:
       case DesktopFlowNodeType.rightClick:
-        return target?.summary ?? 'No target';
+        final prefix =
+            nodeType != DesktopFlowNodeType.rightClick && clickButton != 'left'
+            ? '$clickButton · '
+            : '';
+        return '$prefix${target?.summary ?? "No target"}';
       case DesktopFlowNodeType.typeText:
         if (text == null || text!.isEmpty) return 'No text set';
         final prefix = autoDetectInput ? 'Auto: ' : '';
         final value = text!.length > 24
             ? '${text!.substring(0, 24)}...'
             : text!;
-        final suffix = (postAction != null && postAction != 'none')
+        final suffix = effectivePostAction != 'none'
             ? ' ⏎${postAction!.substring(0, 1).toUpperCase()}${postAction!.substring(1)}'
             : '';
         return '$prefix$value$suffix';
@@ -1016,20 +1422,47 @@ class DesktopFlowNode {
       case DesktopFlowNodeType.screenshot:
         return 'Capture screen';
       case DesktopFlowNodeType.scroll:
+        if (scrollMode == 'distance') {
+          final path = target?.mode == UITargetMode.browserDom
+              ? null
+              : scrollPath;
+          if (path != null && !path.isValid) {
+            return 'Select different Start / End points';
+          }
+          return '${path?.direction ?? scrollDirection ?? "down"} '
+              '${target?.mode == UITargetMode.browserDom ? '' : '≈'}'
+              '${effectiveScrollDistance.toStringAsFixed(0)}px'
+              '${path != null
+                  ? scrollDistanceSource == 'custom'
+                        ? ' · Custom'
+                        : ' · Start → End'
+                  : ''}';
+        }
+        if (scrollPath != null && target?.mode != UITargetMode.browserDom) {
+          return scrollPath!.isValid
+              ? '${scrollPath!.direction} ×${scrollAmount ?? 3} · Start → End'
+              : 'Select different Start / End points';
+        }
         return '${scrollDirection ?? "down"} ×${scrollAmount ?? 3}';
       case DesktopFlowNodeType.swipe:
+        if (usesBrowserSwipe) {
+          return 'Browser · ${swipeDirection ?? "down"} ${swipeDistance ?? 300}px';
+        }
         if (swipeEndX != null && swipeEndY != null) {
           return '(${swipeStartX ?? 0},${swipeStartY ?? 0}) \u2192 ($swipeEndX,$swipeEndY)';
         }
         return '${swipeDirection ?? "down"} ${swipeDistance ?? 300}px';
       case DesktopFlowNodeType.repeat:
-        return '${repeatCount ?? 1} iterations';
+        return repeatUntilStopped
+            ? 'Until stopped'
+            : '${repeatCount ?? 1} iterations';
       case DesktopFlowNodeType.conditional:
         return _conditionSummary;
       case DesktopFlowNodeType.visualTrigger:
         if (templateImagePath == null || templateImagePath!.isEmpty) {
           return 'No template set';
         }
+        if (configurationError != null) return configurationError!;
         return '${visualAction ?? "click"} @ ${((matchThreshold ?? 0.8) * 100).toInt()}%';
       case DesktopFlowNodeType.uiDetect:
         final action = detectAction ?? 'click_first';
@@ -1053,8 +1486,10 @@ class DesktopFlowNode {
     double? y,
     String? onFailureEdgeId,
     UITargetSelector? target,
+    String? clickButton,
     String? text,
     bool? autoDetectInput,
+    bool? replaceText,
     String? postAction,
     KeyboardNodeConfig? keyboardConfig,
     String? appName,
@@ -1062,14 +1497,24 @@ class DesktopFlowNode {
     int? delayMs,
     String? scrollDirection,
     int? scrollAmount,
+    ScrollPath? scrollPath,
+    String? scrollMode,
+    double? scrollDistance,
+    String? scrollDistanceSource,
+    String? scrollTargetScope,
+    String? swipeExecution,
+    String? swipeMode,
     String? swipeDirection,
     int? swipeDistance,
     int? swipeDuration,
+    String? swipeButton,
+    List<Map<String, double>>? swipePath,
     int? swipeStartX,
     int? swipeStartY,
     int? swipeEndX,
     int? swipeEndY,
     int? repeatCount,
+    bool? repeatUntilStopped,
     String? conditionOperator,
     String? conditionAttribute,
     String? conditionValue,
@@ -1096,8 +1541,10 @@ class DesktopFlowNode {
       y: y ?? this.y,
       onFailureEdgeId: onFailureEdgeId ?? this.onFailureEdgeId,
       target: target ?? this.target,
+      clickButton: clickButton ?? this.clickButton,
       text: text ?? this.text,
       autoDetectInput: autoDetectInput ?? this.autoDetectInput,
+      replaceText: replaceText ?? this.replaceText,
       postAction: postAction ?? this.postAction,
       keyboardConfig: keyboardConfig ?? this.keyboardConfig,
       appName: appName ?? this.appName,
@@ -1105,14 +1552,24 @@ class DesktopFlowNode {
       delayMs: delayMs ?? this.delayMs,
       scrollDirection: scrollDirection ?? this.scrollDirection,
       scrollAmount: scrollAmount ?? this.scrollAmount,
+      scrollPath: scrollPath ?? this.scrollPath,
+      scrollMode: scrollMode ?? this.scrollMode,
+      scrollDistance: scrollDistance ?? this.scrollDistance,
+      scrollDistanceSource: scrollDistanceSource ?? this.scrollDistanceSource,
+      scrollTargetScope: scrollTargetScope ?? this.scrollTargetScope,
+      swipeExecution: swipeExecution ?? this.swipeExecution,
+      swipeMode: swipeMode ?? this.swipeMode,
       swipeDirection: swipeDirection ?? this.swipeDirection,
       swipeDistance: swipeDistance ?? this.swipeDistance,
       swipeDuration: swipeDuration ?? this.swipeDuration,
+      swipeButton: swipeButton ?? this.swipeButton,
+      swipePath: swipePath ?? this.swipePath,
       swipeStartX: swipeStartX ?? this.swipeStartX,
       swipeStartY: swipeStartY ?? this.swipeStartY,
       swipeEndX: swipeEndX ?? this.swipeEndX,
       swipeEndY: swipeEndY ?? this.swipeEndY,
       repeatCount: repeatCount ?? this.repeatCount,
+      repeatUntilStopped: repeatUntilStopped ?? this.repeatUntilStopped,
       conditionOperator: conditionOperator ?? this.conditionOperator,
       conditionAttribute: conditionAttribute ?? this.conditionAttribute,
       conditionValue: conditionValue ?? this.conditionValue,
@@ -1140,8 +1597,18 @@ class DesktopFlowNode {
     return null;
   }
 
+  static int? _readScrollAmount(Map<String, dynamic> json) {
+    final amount = json['scrollAmount'] as int?;
+    // Older action-history exports copied raw wheel units into this field.
+    // The unit marker makes the migration idempotent for new flows.
+    if (amount != null && amount > 20 && json['scrollAmountUnit'] == null) {
+      return (amount / 120).round().clamp(1, 20);
+    }
+    return amount;
+  }
+
   String get _conditionSummary {
-    switch (conditionOperator ?? conditionAttribute ?? 'element_exists') {
+    switch (effectiveCondition) {
       case 'element_missing':
         return 'If target is missing';
       case 'name_contains':
@@ -1161,8 +1628,9 @@ class DesktopFlowNode {
       case 'focused':
         return 'If target is focused';
       case 'element_exists':
-      default:
         return 'If target exists';
+      default:
+        return 'Unsupported condition';
     }
   }
 }
@@ -1325,6 +1793,34 @@ class DesktopFlow {
     'trigger': trigger.toJson(),
   };
 
+  /// Check all branches before dispatching even the first action.
+  String? get configurationError {
+    for (final node in nodes) {
+      final error = node.configurationError;
+      if (error != null) {
+        return '${node.label.isEmpty ? node.nodeType.displayName : node.label} — $error';
+      }
+    }
+    return null;
+  }
+
+  /// Copy the whole graph, including nested browser and window bindings.
+  /// Keep non-finite values intact so node validation can report them.
+  DesktopFlow snapshot() {
+    dynamic copy(dynamic value) {
+      if (value is List) return value.map(copy).toList();
+      if (value is Map) {
+        return <String, dynamic>{
+          for (final entry in value.entries)
+            entry.key as String: copy(entry.value),
+        };
+      }
+      return value;
+    }
+
+    return DesktopFlow.fromJson(copy(toJson()));
+  }
+
   /// Find the start node (there should be exactly one).
   DesktopFlowNode? get startNode {
     try {
@@ -1332,6 +1828,80 @@ class DesktopFlow {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Resolve aliases on an editor copy or execution snapshot. Keep invalid
+  /// graphs intact for repair and never choose a wire by accident.
+  String? normalizePorts() {
+    final labels = <DesktopFlowEdge, String>{};
+    for (final node in nodes) {
+      final type = node.nodeType;
+      final outgoing = outgoingEdges(node.id);
+      final conditional = type == DesktopFlowNodeType.conditional;
+      final loop =
+          type == DesktopFlowNodeType.repeat ||
+          type == DesktopFlowNodeType.dataIterator;
+      final primary = conditional
+          ? 'true'
+          : loop
+          ? 'body'
+          : 'success';
+      final failure = conditional ? 'false' : 'failure';
+      final used = <String>{};
+      final legacy = <DesktopFlowEdge>[];
+      final failureId = node.onFailureEdgeId;
+      if (failureId != null && !outgoing.any((e) => e.id == failureId)) {
+        return 'Invalid failure connection for ${node.label}.';
+      }
+      for (final edge in outgoing) {
+        final label = (edge.label ?? '').toLowerCase();
+        if (type == DesktopFlowNodeType.done) {
+          return 'Done cannot have an outgoing connection.';
+        }
+        if (label.isEmpty && edge.id != failureId) {
+          legacy.add(edge);
+          continue;
+        }
+        final port = edge.id == failureId
+            ? failure
+            : switch (label) {
+                'success' || 'true' => primary,
+                'failure' || 'false' => failure,
+                'body' || 'done' when loop => label,
+                _ => null,
+              };
+        if (port == null ||
+            (port == failure && type == DesktopFlowNodeType.start)) {
+          return 'Unsupported output "$label" on ${node.label}.';
+        }
+        if (!used.add(port)) {
+          return 'Multiple connections on ${node.label} output "$port".';
+        }
+        labels[edge] = port;
+      }
+
+      // Legacy conditional files fill unused True and False slots in order.
+      // Older Repeat graphs used two unlabeled edges for Body and Done.
+      final slots = [
+        if (!used.contains(primary)) primary,
+        if (conditional && !used.contains(failure)) failure,
+        if (type == DesktopFlowNodeType.repeat &&
+            !used.contains(primary) &&
+            !used.contains('done'))
+          'done',
+      ];
+      if (legacy.length > slots.length) {
+        return 'Ambiguous connections on ${node.label}.';
+      }
+      for (var i = 0; i < legacy.length; i++) {
+        labels[legacy[i]] = slots[i];
+      }
+    }
+    labels.forEach((edge, label) => edge.label = label);
+    for (final node in nodes) {
+      node.onFailureEdgeId = null;
+    }
+    return null;
   }
 
   /// Get all outgoing edges from a given node.

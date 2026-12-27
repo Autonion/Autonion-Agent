@@ -33,6 +33,12 @@ class OllamaService extends AiService {
       'model': _config.ollamaModel,
       'messages': messages.map((m) => m.toOllamaJson()).toList(),
       'stream': false,
+      // Keep the local reasoning model's output budget for the action itself.
+      if (RegExp(
+        r'(^|/)qwen3\.5(?:[:\-]|$)',
+        caseSensitive: false,
+      ).hasMatch(_config.ollamaModel))
+        'think': false,
       'options': {'temperature': 0.1, 'num_predict': 2048},
     };
 

@@ -5,6 +5,8 @@ class PairedDevice {
   final String id;
   final String name;
   final String secret;
+  // The Windows sign-in helper never receives the WSS or Ollama credential.
+  final String? preloginSecret;
   final DateTime pairedAt;
   final DateTime lastSeen;
   final String? lastIp;
@@ -13,6 +15,7 @@ class PairedDevice {
     required this.id,
     required this.name,
     required this.secret,
+    this.preloginSecret,
     required this.pairedAt,
     required this.lastSeen,
     this.lastIp,
@@ -30,6 +33,7 @@ class PairedDevice {
       id: id ?? this.id,
       name: name ?? this.name,
       secret: secret ?? this.secret,
+      preloginSecret: preloginSecret,
       pairedAt: pairedAt ?? this.pairedAt,
       lastSeen: lastSeen ?? this.lastSeen,
       lastIp: lastIp ?? this.lastIp,
@@ -41,6 +45,7 @@ class PairedDevice {
       'id': id,
       'name': name,
       'secret': secret,
+      'prelogin_secret':preloginSecret,
       'paired_at': pairedAt.toIso8601String(),
       'last_seen': lastSeen.toIso8601String(),
       'last_ip': lastIp,
@@ -52,6 +57,7 @@ class PairedDevice {
       id: map['id'] as String,
       name: map['name'] as String? ?? 'Companion Device',
       secret: map['secret'] as String? ?? '',
+      preloginSecret:map['prelogin_secret'] as String?,
       pairedAt: map['paired_at'] != null
           ? DateTime.tryParse(map['paired_at'] as String) ?? DateTime.now()
           : DateTime.now(),

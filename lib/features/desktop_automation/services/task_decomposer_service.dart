@@ -28,6 +28,7 @@ class TaskDecomposerService {
   static const _conjunctionPatterns = [
     r'\s+and\s+then\s+',
     r'\s+and\s+after\s+that\s+',
+    r'\s+and\s+(?!(?:type|write) (?:only )?the time\b)(?=(?:type|write|press|select|click|launch|open|start|draw|take|capture|scroll|calculate|replace|change|append|switch|move)\b)',
     r'\s+after\s+that\s+',
     r'\s+then\s+',
     r'\s+next\s+',
@@ -39,13 +40,13 @@ class TaskDecomposerService {
   ];
 
   static const _actionVerbs = {
-    'open', 'launch', 'start', 'run',
+    'open', 'launch', 'start', 'run', 'calculate', 'compute', 'evaluate', 'translate',
     'create', 'make', 'compose',
     'search', 'find', 'look', 'check',
     'go', 'navigate', 'switch',
     'click', 'tap', 'press', 'select', 'choose', 'pick',
     'type', 'write', 'enter', 'input',
-    'delete', 'remove', 'clear', 'rename',
+    'delete', 'remove', 'clear', 'rename', 'replace', 'append', 'convert',
     'play', 'pause', 'stop', 'resume', 'record',
     'close', 'exit', 'quit', 'maximize', 'minimize', 'restore', 'resize',
     'save', 'download', 'upload',
@@ -136,6 +137,18 @@ class TaskDecomposerService {
 
   List<String> _splitByConjunctions(String command) {
     final protected = _protectQuotedText(command);
+    // Split mixed explicit connectors in order, without splitting list items
+    // or commas inside the content the user is asking us to compose.
+    final explicit = protected.text
+        .split(RegExp(_conjunctionPatterns.take(8).join('|'), caseSensitive: false))
+        .map((s) => protected.restore(s.trim().replaceFirst(RegExp(r',$'), '')))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (explicit.length > 1 && explicit.every(_hasActionVerb) &&
+        explicit.skip(1).every((s) => !_relativePrefixes.contains(
+            s.toLowerCase().split(RegExp(r'\s+')).first))) {
+      return explicit;
+    }
     for (final pattern in _conjunctionPatterns) {
       final regex = RegExp(pattern, caseSensitive: false);
       final parts = protected.text
@@ -160,7 +173,8 @@ class TaskDecomposerService {
   }
 
   List<String> _splitByVerbBoundaries(String command) {
-    final words = command.split(RegExp(r'\s+'));
+    final protected = _protectQuotedText(command);
+    final words = protected.text.split(RegExp(r'\s+'));
     if (words.length < 3) return [command];
 
     final boundaries = [0];
@@ -196,10 +210,13 @@ class TaskDecomposerService {
     });
     if (hasInvalidFragment) return [command];
 
-    return fragments;
+    // A preamble ("please", "can you") isn't a separate action.
+    if (!_hasActionVerb(fragments.first)) return [command];
+    return fragments.map(protected.restore).toList();
   }
 
   bool _hasActionVerb(String text) {
+    if (RegExp(r'\bwork\s+out\b', caseSensitive: false).hasMatch(text)) return true;
     return text.toLowerCase().split(RegExp(r'\s+')).any((word) =>
       _actionVerbs.contains(word.replaceAll(RegExp(r'[,\.!?]$'), '')),
     );

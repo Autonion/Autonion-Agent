@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Autonion Swipe Lab</title>
+<style>
+body{margin:0;font:24px/48px monospace;background:#163448;color:white}
+output{position:fixed;inset:0 0 auto;background:#082334;color:#79fdd8;font:18px/30px monospace;user-select:none;pointer-events:none}
+main{width:3200px}
+</style>
+<main></main><output></output>
+<script>
+const main=document.querySelector('main'), output=document.querySelector('output')
+for(let i=0;i<140;i++) {
+  const row=document.createElement('div')
+  row.textContent=String(i).padStart(3,'0')+'  '+'Swipe across this sentence to select text.  '.repeat(5)
+  main.append(row)
+}
+let down=0,up=0,touch=0,wheel=0,selected=0,start=0,ms=0
+function show(){
+  const scale=devicePixelRatio
+  const x=Math.round((screenX+(outerWidth-innerWidth)/2+innerWidth*.3)*scale)
+  const y=Math.round((screenY+outerHeight-innerHeight+innerHeight*.6)*scale)
+  output.textContent='Autonion Swipe Lab | start near '+x+','+y+' | mouse '+down+'/'+up+' | touch '+touch+' | wheel '+wheel+' | selection '+selected+' | scroll '+scrollX+','+scrollY+' | drag ms '+ms
+}
+onmousedown=()=>{down++;start=performance.now();show()}
+onmouseup=()=>{up++;ms=Math.round(performance.now()-start);show()}
+addEventListener('touchstart',()=>{touch++;show()},{passive:true})
+addEventListener('wheel',()=>{wheel++;show()},{passive:true})
+document.onselectionchange=()=>{selected=String(getSelection()).length;show()}
+onscroll=onresize=show
+show()
+</script>

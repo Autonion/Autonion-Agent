@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Autonion demo — source records</title>
+<style>
+  body { font: 16px system-ui; background: #111827; color: #f9fafb; max-width: 650px; margin: 40px auto; padding: 0 24px; }
+  h1 { font-size: 28px; } p { color: #a5b4c7; }
+  article { background: #1f2937; padding: 20px; border-radius: 16px; margin: 18px 0; }
+  .value { padding: 14px; background: #374151; margin: 8px 0; border-radius: 8px; }
+  button { float: right; cursor: pointer; }
+</style>
+<h1>Source records</h1>
+<p>Pick the list containing these three cards. Field names: first_name, last_name, email. Items per record: 1.</p>
+<main id="people">
+  <article class="person"><h2>1</h2><div class="value">Arthur<button>Copy</button></div><div class="value">Coleman<button>Copy</button></div><div class="value">arthur@example.test<button>Copy</button></div></article>
+  <article class="person"><h2>2</h2><div class="value">Oliver<button>Copy</button></div><div class="value">Bennett<button>Copy</button></div><div class="value">oliver@example.test<button>Copy</button></div></article>
+  <article class="person"><h2>3</h2><div class="value">Amelia<button>Copy</button></div><div class="value">Brooks<button>Copy</button></div><div class="value">amelia@example.test<button>Copy</button></div></article>
+</main>
+<script>
+  document.querySelectorAll('button').forEach(button => button.onclick = async () => {
+    await navigator.clipboard.writeText(button.parentElement.firstChild.textContent.trim());
+    button.textContent = 'Copied';
+  });
+</script>
+</html>

@@ -1,3 +1,5 @@
+import 'calculator_command.dart';
+
 enum TaskSurface { desktop, browser }
 
 /// Constraints come from the user's words/transport, never from a tool result.
@@ -79,7 +81,7 @@ class TaskIntent {
         ? TaskSurface.desktop
         : target == 'browser'
         ? TaskSurface.browser
-        : app != null
+        : app != null || _isDesktopOperation(lower)
         ? TaskSurface.desktop
         : null;
     final goal = correction && app != null
@@ -95,10 +97,29 @@ class TaskIntent {
     );
   }
 
+  static bool _isDesktopOperation(String lower) {
+    if (CalculatorCommand.parse(lower) != null) return true;
+    if (RegExp(
+      r'^(?:please\s+)?(?:in|using|with)\s+(?:the\s+)?(?:windows\s+)?(?:notepad|calculator|paint|file explorer|clock)\b',
+    ).hasMatch(lower))
+      return true;
+    // Avoid asking a model to classify explicit desktop interactions.
+    return RegExp(
+      r'^(?:please\s+)?(?:take (?:a )?(?:full[- ]screen )?screen\s?shot|(?:type|write|select|replace|calculate|press|undo|redo|append|clear|edit|enter)\b.*\b(?:notepad|calculator|paint)|(?:open|start|launch) (?:the )?(?:notepad|calculator|paint) (?:and|then) .+)[.!]?$',
+    ).hasMatch(lower);
+  }
+
   /// Only a single app-opening request can bypass the general agent loop.
   static String? launchAppName(String request) {
     var text = request.trim().replaceAll(RegExp(r'[.!]+$'), '');
-    text = text.replaceFirst(RegExp(r'^please\s+', caseSensitive: false), '');
+    text = text.replaceFirst(
+      RegExp(r'^please[,\s]+', caseSensitive: false),
+      '',
+    );
+    text = text.replaceFirst(
+      RegExp(r'[,\s]+please$', caseSensitive: false),
+      '',
+    );
     text = text.replaceFirst(
       RegExp(r'^i (?:asked|meant) (?:you )?to\s+', caseSensitive: false),
       '',
@@ -137,6 +158,7 @@ class TaskIntent {
           '',
         )
         .trim();
+    if (name.toLowerCase() == 'file explorer') return name;
     if (name.isEmpty ||
         RegExp(
           r'[/\\:]|\.(?:com|org|net|exe|txt|pdf|docx?|xlsx?|pptx?)\b|\b(?:app|application|program|website|web|file|folder|document|presentation|slideshow|report|my|this|that|it|and|then|with|in|on)\b',

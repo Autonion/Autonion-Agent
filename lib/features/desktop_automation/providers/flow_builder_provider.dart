@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
 
 import '../../../core/services/logging_service.dart';
 import '../models/automation_tier.dart';
@@ -99,6 +100,24 @@ class FlowBuilderProvider extends ChangeNotifier {
 
   /// Whether changes have been made since last save.
   bool _isDirty = false;
+  int _revision = 0;
+  int _openRequest = 0;
+  final _pendingPasswords = <String, String?>{};
+  bool hasPendingPassword(String id) => _pendingPasswords.containsKey(id);
+  @override
+  void dispose() {
+    _pendingPasswords.clear();
+    super.dispose();
+  }
+
+  Future<void> _writes = Future.value();
+
+  void _markDirty() {
+    _openRequest++;
+    _revision++;
+    _isDirty = true;
+  }
+
   bool get isDirty => _isDirty;
 
   // ── Loading ─────────────────────────────────────────────
@@ -110,11 +129,22 @@ class FlowBuilderProvider extends ChangeNotifier {
   }
 
   /// Open the builder with an existing flow.
-  Future<void> openFlow(String id) async {
+  Future<void> openFlow(String id, {bool run = false}) async {
+    final opening = ++_openRequest;
+    await _writes;
     final flow = await _storage.loadFlow(id);
     if (flow != null) {
-      // Auto-migrate old Data Iterator edges: success → body
-      _migrateDataIteratorEdges(flow);
+      flow.normalizePorts();
+      for (final unlock in flow.nodes.where(
+        (n) => n.nodeType == DesktopFlowNodeType.unlock,
+      )) {
+        unlock.hasUnlockPassword = await _credentials.hasUnlockPassword(
+          unlock.id,
+          flowId: flow.id,
+        );
+      }
+      if (opening != _openRequest) return;
+      _pendingPasswords.clear();
       _currentFlow = flow;
       _selectedNodeId = null;
       _connectingFromNodeId = null;
@@ -123,41 +153,23 @@ class FlowBuilderProvider extends ChangeNotifier {
       _progressLog.clear();
       _lastResult = null;
       notifyListeners();
-    }
-  }
-
-  /// Migrate old flows: for Data Iterator nodes, rename 'success' edges
-  /// to 'body' if there's no explicit 'body' edge already.
-  void _migrateDataIteratorEdges(DesktopFlow flow) {
-    bool migrated = false;
-    for (final node in flow.nodes) {
-      if (node.nodeType != DesktopFlowNodeType.dataIterator) continue;
-
-      final outgoing = flow.outgoingEdges(node.id).toList();
-      final hasBody = outgoing.any((e) => e.label?.toLowerCase() == 'body');
-      if (hasBody) continue; // already migrated
-
-      for (final edge in outgoing) {
-        if (edge.label?.toLowerCase() == 'success') {
-          edge.label = 'body';
-          migrated = true;
-          break; // only rename the first success edge
-        }
+      if (run &&
+          opening == _openRequest &&
+          flow.id == id &&
+          identical(_currentFlow, flow)) {
+        await runFlow();
       }
-    }
-    if (migrated) {
-      // Save the migrated flow silently
-      _storage.saveFlow(flow);
     }
   }
 
   /// Create a new empty flow and open it in the builder.
   void newFlow(String name, {String description = ''}) {
+    _pendingPasswords.clear();
     _currentFlow = DesktopFlow.empty(name, description: description);
     _selectedNodeId = null;
     _connectingFromNodeId = null;
     _isBuilderOpen = true;
-    _isDirty = true;
+    _markDirty();
     _progressLog.clear();
     _lastResult = null;
     notifyListeners();
@@ -165,6 +177,10 @@ class FlowBuilderProvider extends ChangeNotifier {
 
   /// Close the builder and return to the list.
   void closeBuilder() {
+    _openRequest++;
+    _pendingPasswords.clear();
+    _currentFlow = null;
+    _isDirty = false;
     _isBuilderOpen = false;
     _selectedNodeId = null;
     _connectingFromNodeId = null;
@@ -197,6 +213,10 @@ class FlowBuilderProvider extends ChangeNotifier {
     } else if (type == DesktopFlowNodeType.scroll) {
       node.scrollDirection = 'down';
       node.scrollAmount = 3;
+      node.scrollDistance = 500;
+      node.scrollDistanceSource = 'custom';
+    } else if (type == DesktopFlowNodeType.swipe) {
+      node.swipeMode = 'touch';
     } else if (type == DesktopFlowNodeType.repeat) {
       node.repeatCount = 3;
     } else if (type == DesktopFlowNodeType.visualTrigger) {
@@ -209,12 +229,18 @@ class FlowBuilderProvider extends ChangeNotifier {
     } else if (type == DesktopFlowNodeType.unlock) {
       node.unlockMethod = 'password';
     } else if (type == DesktopFlowNodeType.dataIterator) {
-      node.dataIteratorConfig = const DataIteratorConfig();
+      node.dataIteratorConfig = const DataIteratorConfig(
+        clickEachItem: false,
+        continueOnError: false,
+      );
+      node.containerTarget = const UITargetSelector(
+        mode: UITargetMode.browserDom,
+      );
     }
 
     _currentFlow!.nodes.add(node);
     _selectedNodeId = node.id;
-    _isDirty = true;
+    _markDirty();
     notifyListeners();
   }
 
@@ -222,21 +248,15 @@ class FlowBuilderProvider extends ChangeNotifier {
   void removeNode(String nodeId) {
     if (_currentFlow == null) return;
 
-    // Clean up secure credentials for unlock nodes.
-    final node = _currentFlow!.findNode(nodeId);
-    if (node != null && node.nodeType == DesktopFlowNodeType.unlock) {
-      final flowId = _currentFlow!.id;
-      unawaited(_credentials.deleteUnlockPassword(nodeId));
-      unawaited(_deletePreloginUnlockForFlow(flowId));
-    }
-
+    // Defer credential removal until the edit has been saved.
+    _pendingPasswords.remove(nodeId);
     _currentFlow!.nodes.removeWhere((n) => n.id == nodeId);
     _currentFlow!.edges.removeWhere(
       (e) => e.fromNodeId == nodeId || e.toNodeId == nodeId,
     );
 
     if (_selectedNodeId == nodeId) _selectedNodeId = null;
-    _isDirty = true;
+    _markDirty();
     notifyListeners();
   }
 
@@ -247,7 +267,7 @@ class FlowBuilderProvider extends ChangeNotifier {
     final idx = _currentFlow!.nodes.indexWhere((n) => n.id == updatedNode.id);
     if (idx != -1) {
       _currentFlow!.nodes[idx] = updatedNode;
-      _isDirty = true;
+      _markDirty();
       notifyListeners();
     }
   }
@@ -263,7 +283,7 @@ class FlowBuilderProvider extends ChangeNotifier {
       // and hit-testing fails (nodes become stuck).
       node.x = x.clamp(0.0, 19800.0); // canvasSize(20000) - nodeWidth(~170)
       node.y = y.clamp(0.0, 19900.0); // canvasSize(20000) - nodeHeight(~80)
-      _isDirty = true;
+      _markDirty();
       notifyListeners();
     }
   }
@@ -292,6 +312,14 @@ class FlowBuilderProvider extends ChangeNotifier {
       return;
     }
 
+    final source = _currentFlow!.findNode(_connectingFromNodeId!);
+    if (source == null ||
+        _currentFlow!.findNode(toNodeId) == null ||
+        (source.nodeType == DesktopFlowNodeType.start &&
+            !const {null, 'success', 'true'}.contains(_connectingEdgeLabel))) {
+      cancelConnection();
+      return;
+    }
     // Check for duplicate edge with same label
     final exists = _currentFlow!.edges.any(
       (e) =>
@@ -305,7 +333,10 @@ class FlowBuilderProvider extends ChangeNotifier {
         _currentFlow!.edges.removeWhere(
           (e) =>
               e.fromNodeId == _connectingFromNodeId &&
-              e.label == _connectingEdgeLabel,
+              (e.label == _connectingEdgeLabel ||
+                  (_connectingEdgeLabel == 'success' &&
+                      (e.label ?? '').isEmpty &&
+                      e.id != source.onFailureEdgeId)),
         );
       }
 
@@ -315,7 +346,7 @@ class FlowBuilderProvider extends ChangeNotifier {
         label: _connectingEdgeLabel,
       );
       _currentFlow!.edges.add(edge);
-      _isDirty = true;
+      _markDirty();
     }
 
     _connectingFromNodeId = null;
@@ -334,7 +365,7 @@ class FlowBuilderProvider extends ChangeNotifier {
   void removeEdge(String edgeId) {
     if (_currentFlow == null) return;
     _currentFlow!.edges.removeWhere((e) => e.id == edgeId);
-    _isDirty = true;
+    _markDirty();
     notifyListeners();
   }
 
@@ -344,7 +375,7 @@ class FlowBuilderProvider extends ChangeNotifier {
     final edge = _currentFlow!.findEdge(edgeId);
     if (edge != null) {
       edge.label = newLabel;
-      _isDirty = true;
+      _markDirty();
       notifyListeners();
     }
   }
@@ -412,6 +443,23 @@ class FlowBuilderProvider extends ChangeNotifier {
     return result;
   }
 
+  /// Picks or adjusts the Start/End markers that aim and direct wheel input.
+  Future<ScrollPath?> selectScrollPoints({
+    ScrollPath? initialPath,
+    bool bindTarget = true,
+  }) async {
+    final response = await _bridge.sendCommand('select_scroll_points', {
+      if (initialPath != null) 'initialPoints': initialPath.toJson(),
+      if (!bindTarget) 'bindTarget': false,
+    });
+    if (response is! Map || response['cancelled'] == true) return null;
+    final path = ScrollPath.fromJson(Map<String, dynamic>.from(response));
+    if (!path.isValid) {
+      throw StateError('Place Scroll Start and End at different positions.');
+    }
+    return path;
+  }
+
   /// Opens a fullscreen marker overlay where the user clicks to place a
   /// single draggable point.  Returns {x, y, screenshotBase64, ...} in
   /// screen coords, or `null` if cancelled.
@@ -443,7 +491,11 @@ class FlowBuilderProvider extends ChangeNotifier {
     }
 
     final safeNodeId = nodeId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
-    final file = File(p.join(dir.path, '$safeNodeId.png'));
+    // A replacement belongs to the draft. Discarding it must leave the
+    // previously saved flow's image unchanged.
+    final file = File(
+      p.join(dir.path, '${safeNodeId}_${const Uuid().v4()}.png'),
+    );
     await file.writeAsBytes(pngBytes, flush: true);
     _log.info('FlowBuilder', 'Saved visual template: ${file.path}');
     return file.path;
@@ -496,7 +548,7 @@ class FlowBuilderProvider extends ChangeNotifier {
   void updateFlowName(String name) {
     if (_currentFlow == null) return;
     _currentFlow!.name = name;
-    _isDirty = true;
+    _markDirty();
     notifyListeners();
   }
 
@@ -504,7 +556,7 @@ class FlowBuilderProvider extends ChangeNotifier {
   void updateFlowDescription(String description) {
     if (_currentFlow == null) return;
     _currentFlow!.description = description;
-    _isDirty = true;
+    _markDirty();
     notifyListeners();
   }
 
@@ -512,40 +564,92 @@ class FlowBuilderProvider extends ChangeNotifier {
   void updateFlowTrigger(FlowTrigger trigger) {
     if (_currentFlow == null) return;
     _currentFlow!.trigger = trigger;
-    _isDirty = true;
+    _markDirty();
     notifyListeners();
   }
 
   // ── Persistence ────────────────────────────────────────
 
   /// Save the current flow to disk.
-  Future<void> saveFlow() async {
-    if (_currentFlow == null) return;
-    await _storage.saveFlow(_currentFlow!);
-
-    // Sync any unlock nodes in this flow to the prelogin helper service
-    for (final node in _currentFlow!.nodes) {
-      if (node.nodeType == DesktopFlowNodeType.unlock) {
-        final password = await _credentials.getUnlockPassword(node.id);
-        if (password != null && password.isNotEmpty) {
-          await _provisionPreloginUnlock(node.id, password);
+  Future<void> saveFlow() {
+    final draft = _currentFlow;
+    if (draft == null) return Future.value();
+    final revision = _revision;
+    final snapshot = draft.snapshot();
+    final passwords = Map.of(_pendingPasswords);
+    final task = _writes.then((_) async {
+      final previous = await _storage.loadFlow(snapshot.id);
+      await _storage.saveFlow(snapshot);
+      for (final change in passwords.entries) {
+        if (snapshot.findNode(change.key)?.nodeType !=
+            DesktopFlowNodeType.unlock) {
+          continue;
+        }
+        final password = change.value;
+        if (password == null) {
+          await _credentials.deleteUnlockPassword(
+            change.key,
+            flowId: snapshot.id,
+          );
+          await _deletePreloginUnlockForFlow(snapshot.id);
+        } else {
+          await _credentials.saveUnlockPassword(
+            change.key,
+            password,
+            flowId: snapshot.id,
+          );
         }
       }
-    }
-
-    _isDirty = false;
-    await loadFlows(); // Refresh the list
-    notifyListeners();
-    _log.info('FlowBuilder', 'Flow saved: "${_currentFlow!.name}"');
+      if (previous != null) {
+        for (final old in previous.nodes.where(
+          (n) => n.nodeType == DesktopFlowNodeType.unlock,
+        )) {
+          if (snapshot.findNode(old.id) == null) {
+            await _credentials.deleteUnlockPassword(
+              old.id,
+              flowId: snapshot.id,
+            );
+            await _deletePreloginUnlockForFlow(snapshot.id);
+          }
+        }
+      }
+      for (final node in snapshot.nodes.where(
+        (n) => n.nodeType == DesktopFlowNodeType.unlock,
+      )) {
+        final password = await _credentials.getUnlockPassword(
+          node.id,
+          flowId: snapshot.id,
+        );
+        if (password != null && password.isNotEmpty) {
+          await _provisionPreloginUnlock(snapshot, node.id, password);
+        }
+      }
+      if (identical(_currentFlow, draft) && revision == _revision) {
+        _pendingPasswords.clear();
+        draft.updatedAt = snapshot.updatedAt;
+        _isDirty = false;
+      }
+      await loadFlows();
+      _log.info('FlowBuilder', 'Flow saved: "${snapshot.name}"');
+    });
+    // Report this error to its caller but let subsequent saves proceed.
+    _writes = task.catchError((Object _) {});
+    return task;
   }
 
   /// Delete a flow by ID.
   Future<void> deleteFlow(String id) async {
+    await _writes;
+    final deleting = await _storage.loadFlow(id);
+    for (final node in deleting?.nodes ?? <DesktopFlowNode>[]) {
+      if (node.nodeType == DesktopFlowNodeType.unlock) {
+        await _credentials.deleteUnlockPassword(node.id, flowId: id);
+      }
+    }
     await _deletePreloginUnlockForFlow(id);
     await _storage.deleteFlow(id);
     if (_currentFlow?.id == id) {
-      _currentFlow = null;
-      _isBuilderOpen = false;
+      closeBuilder();
     }
     await loadFlows();
     notifyListeners();
@@ -583,7 +687,7 @@ class FlowBuilderProvider extends ChangeNotifier {
   }
 
   /// Import a flow from a user-chosen JSON file.
-  Future<bool> importFlow() async {
+  Future<bool> importFlow({void Function(String)? onError}) async {
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: 'Import Flow',
       type: FileType.custom,
@@ -596,7 +700,19 @@ class FlowBuilderProvider extends ChangeNotifier {
     final filePath = result.files.single.path;
     if (filePath == null) return false;
 
-    final flow = await _storage.importFlowFromFile(filePath);
+    final flow = await _storage.importFlowFromFile(
+      filePath,
+      onError: onError,
+      replaceTemplate: (label) async {
+        final pick = await FilePicker.platform.pickFiles(
+          dialogTitle: 'Choose missing PNG for $label',
+          type: FileType.custom,
+          allowedExtensions: ['png'],
+        );
+        final path = pick?.files.single.path;
+        return path == null ? null : File(path).readAsBytes();
+      },
+    );
     if (flow != null) {
       await loadFlows();
       notifyListeners();
@@ -611,9 +727,10 @@ class FlowBuilderProvider extends ChangeNotifier {
     if (_currentFlow == null) return false;
 
     // Save first to ensure we export the latest state
+    final draft = _currentFlow!;
     if (_isDirty) await saveFlow();
-
-    return exportFlow(_currentFlow!.id);
+    if (!identical(_currentFlow, draft) || _isDirty) return false;
+    return exportFlow(draft.id);
   }
 
   // ── Execution ──────────────────────────────────────────
@@ -622,20 +739,35 @@ class FlowBuilderProvider extends ChangeNotifier {
   Future<void> runFlow() async {
     if (_currentFlow == null || _execution.isRunning) return;
 
+    final draft = _currentFlow!;
+    if (_pendingPasswords.isNotEmpty) {
+      _lastResult = FlowExecutionResult(
+        success: false,
+        stepsExecuted: 0,
+        elapsed: Duration.zero,
+        errorMessage:
+            'Save the flow to apply pending password changes before running.',
+      );
+      notifyListeners();
+      return;
+    }
     _progressLog.clear();
     _lastResult = null;
     _executingNodeId = null;
-    notifyListeners();
 
-    _lastResult = await _execution.executeFlow(
-      _currentFlow!,
+    final result = await _execution.executeFlow(
+      draft,
       onProgress: (progress) {
+        if (!identical(_currentFlow, draft)) return;
+        // Long-running Repeat nodes keep only a bounded history.
+        if (_progressLog.length >= 1000) _progressLog.removeRange(0, 100);
         _progressLog.add(progress);
         _executingNodeId = progress.nodeId;
         notifyListeners();
       },
     );
 
+    if (identical(_currentFlow, draft)) _lastResult = result;
     _executingNodeId = null;
     notifyListeners();
   }
@@ -658,6 +790,21 @@ class FlowBuilderProvider extends ChangeNotifier {
     return _execution.executeFlow(flow, onProgress: onProgress);
   }
 
+  Future<String> testScroll(DesktopFlowNode node) async {
+    if (_execution.isRunning) {
+      throw StateError('A flow or test is already running.');
+    }
+    _executingNodeId = node.id;
+    final pending = _execution.testScroll(node.copyWith());
+    notifyListeners();
+    try {
+      return await pending;
+    } finally {
+      _executingNodeId = null;
+      notifyListeners();
+    }
+  }
+
   /// Stop the currently running flow.
   void stopFlow() {
     _execution.stopFlow();
@@ -667,9 +814,12 @@ class FlowBuilderProvider extends ChangeNotifier {
 
   // ── Unlock credential delegates ──────────────────────────
 
-  Future<bool> _provisionPreloginUnlock(String nodeId, String password) async {
-    final flow = _currentFlow;
-    if (!Platform.isWindows || flow == null) return true;
+  Future<bool> _provisionPreloginUnlock(
+    DesktopFlow flow,
+    String nodeId,
+    String password,
+  ) async {
+    if (!Platform.isWindows) return true;
 
     try {
       final ok = await _pipe.provisionUnlockCredential(
@@ -712,47 +862,38 @@ class FlowBuilderProvider extends ChangeNotifier {
     }
   }
 
-  /// Save an unlock password for a node to secure storage and pre-login helper.
-  /// Returns true if saved and provisioned successfully.
+  // Keep secrets outside the graph and apply edits only when its snapshot is saved.
   Future<bool> saveUnlockPassword(String nodeId, String password) async {
-    await _credentials.saveUnlockPassword(nodeId, password);
-    final provisioned = await _provisionPreloginUnlock(nodeId, password);
-
-    // Update the node's flag so the UI shows the saved-password indicator.
-    final node = _currentFlow?.findNode(nodeId);
-    if (node != null) {
-      node.hasUnlockPassword = true;
-      _isDirty = true;
-      notifyListeners();
-    }
-    return provisioned;
+    if (password.isEmpty) return false;
+    return _stagePassword(nodeId, password);
   }
 
-  /// Delete the unlock password for a node.
   Future<void> deleteUnlockPassword(String nodeId) async {
-    await _credentials.deleteUnlockPassword(nodeId);
-    final flowId = _currentFlow?.id;
-    if (flowId != null) {
-      await _deletePreloginUnlockForFlow(flowId);
-    }
-
-    final node = _currentFlow?.findNode(nodeId);
-    if (node != null) {
-      node.hasUnlockPassword = false;
-      _isDirty = true;
-      notifyListeners();
-    }
+    _stagePassword(nodeId, null);
   }
 
-  /// Check if an unlock password exists for a node.
+  bool _stagePassword(String nodeId, String? value) {
+    final node = _currentFlow?.findNode(nodeId);
+    if (node == null || node.nodeType != DesktopFlowNodeType.unlock) {
+      return false;
+    }
+    _pendingPasswords[nodeId] = value;
+    node.hasUnlockPassword = value != null;
+    _markDirty();
+    notifyListeners();
+    return true;
+  }
+
   Future<bool> hasUnlockPassword(String nodeId) async {
-    return _credentials.hasUnlockPassword(nodeId);
+    if (hasPendingPassword(nodeId)) return _pendingPasswords[nodeId] != null;
+    return _credentials.hasUnlockPassword(nodeId, flowId: _currentFlow!.id);
   }
 
   // ── Unlock Admin Setup ──────────────────────────────────────
 
   /// Check whether the Autonion Unlock Helper service is installed and running.
-  Future<bool> isUnlockServiceReady() => _adminService.isUnlockServiceConfigured();
+  Future<bool> isUnlockServiceReady() =>
+      _adminService.isUnlockServiceConfigured();
 
   /// Check whether the current app instance is running elevated as Administrator.
   bool isRunningAsAdmin() => _adminService.isRunningAsAdmin();

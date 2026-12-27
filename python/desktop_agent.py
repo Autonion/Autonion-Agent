@@ -6,9 +6,11 @@ import time
 import io
 import hashlib
 import ctypes
+import threading
 import subprocess
 import uuid
 import re
+import math
 from pathlib import Path
 from ctypes import wintypes
 from unlock_verification import query_console_session, confirm_unlock_result
@@ -16,7 +18,10 @@ from native_apps import discover_windows_apps, open_verified_app
 
 import uiautomation as auto
 import pyautogui
-from mss import mss
+try:
+    from mss import MSS as mss
+except ImportError:  # Older provisioned runtimes expose only the factory.
+    from mss import mss
 
 try:
     import pyperclip
@@ -58,8 +63,57 @@ WINDOW_SCAN_SKIP_PROCESS_NAMES = {
 }
 
 
+class FlowHotkeys:
+    """Only register requested combinations. Win32 ties each one to its message thread."""
+    def __init__(self, bindings):
+        self.bindings = bindings
+        self.stop = threading.Event()
+        self.ready = threading.Event()
+        self.conflicts = []
+        self.latest = None
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        if not self.ready.wait(3):
+            self.stop.set()
+            raise RuntimeError("Flow shortcuts did not start")
+
+    def _run(self):
+        user = ctypes.windll.user32
+        registered = {}
+        try:
+            for index, item in enumerate(self.bindings, 1):
+                # MOD_NOREPEAT prevents repeated runs while the key is held.
+                if user.RegisterHotKey(None, index, int(item["modifiers"]) | 0x4000, int(item["vk"])):
+                    registered[index] = item["id"]
+                else:
+                    self.conflicts.append(item["id"])
+            self.ready.set()
+            msg = wintypes.MSG()
+            while not self.stop.wait(0.025):
+                while user.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1):
+                    if msg.wParam in registered:
+                        with self.lock:
+                            self.latest = (registered[msg.wParam], time.monotonic())
+        finally:
+            for index in registered:
+                user.UnregisterHotKey(None, index)
+
+    def take(self):
+        with self.lock:
+            event, self.latest = self.latest, None
+        if event and time.monotonic() - event[1] < 0.8:
+            return event[0]
+        return None
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(2)
+
+
 class DesktopAgent:
     def __init__(self):
+        self.flow_hotkeys = None
         self._enable_dpi_awareness()
         self._configure_win32_api()
         auto.SetGlobalSearchTimeout(1.0)
@@ -78,6 +132,7 @@ class DesktopAgent:
 
     def run(self):
         eprint("Python bridge starting up. Waiting for JSON commands on stdin...")
+        eprint("Scroll engine: native-feedback-v5 (portable targets; exact wheel counts; independent visual distance)")
         for line in sys.stdin:
             line = line.strip()
             if not line:
@@ -91,8 +146,38 @@ class DesktopAgent:
 
                 if action == "ping":
                     self.send_response(cmd_id, success=True, data="pong")
+                elif action == "flow_hotkeys":
+                    bindings = command["payload"]["bindings"]
+                    if self.flow_hotkeys and self.flow_hotkeys.bindings != bindings:
+                        self.flow_hotkeys.close()
+                        self.flow_hotkeys = None
+                    if bindings and not self.flow_hotkeys:
+                        self.flow_hotkeys = FlowHotkeys(bindings)
+                    worker = self.flow_hotkeys
+                    self.send_response(cmd_id, success=True, data={
+                        "pressed": worker.take() if worker else None,
+                        "conflicts": worker.conflicts if worker else [],
+                    })
+                elif action == "observe_flow_target":
+                    self.send_response(cmd_id, success=True, data=self._observe_flow_target())
                 elif action == "get_screen_state":
                     self.handle_get_screen_state(command)
+                elif action == "explorer_location":
+                    from window_tasks import explorer_location
+                    self.send_response(cmd_id, success=True, data=explorer_location(
+                        self, auto, pyautogui, command.get("payload") or {}))
+                elif action == "select_files":
+                    from window_tasks import select_files
+                    self.send_response(cmd_id, success=True, data=select_files(
+                        self, command.get("payload") or {}))
+                elif action == "paint_rectangle":
+                    from window_tasks import paint_rectangle
+                    self.send_response(cmd_id, success=True, data=paint_rectangle(
+                        self, auto, pyautogui, command.get("payload") or {}))
+                elif action == "notepad_document":
+                    from notepad_editor import notepad_request
+                    self.send_response(cmd_id, success=True, data=notepad_request(
+                        self, auto, command.get("payload") or {}))
                 elif action == "execute_action":
                     self.handle_execute_action(command)
                 elif action == "list_apps":
@@ -105,7 +190,7 @@ class DesktopAgent:
                     self.handle_template_match(command)
                 elif action == "select_ui_element":
                     self.handle_select_ui_element(command)
-                elif action == "select_swipe_points":
+                elif action in ("select_swipe_points", "select_scroll_points"):
                     self.handle_select_swipe_points(command)
                 elif action == "select_click_point":
                     self.handle_select_click_point(command)
@@ -140,6 +225,25 @@ class DesktopAgent:
 
         sys.stdout.write(json.dumps(response) + "\n")
         sys.stdout.flush()
+
+    def _observe_flow_target(self):
+        # Background observations must not replace the node ids or launch
+        # target in use by an interactive picker or a manual automation.
+        saved = (self.node_cache, self.active_window_info, self.last_tree_truncated,
+                 self.last_target_window_handle, self.last_target_window_info)
+        try:
+            self.node_cache = {}
+            elements = self._get_accessibility_tree({"foregroundOnly": True})
+            info = self.active_window_info
+            hwnd = info.get("handle") or info.get("hwnd")
+            if info.get("source") != "foreground" or (
+                    sys.platform == "win32" and (not hwnd or not self._is_foreground_window(hwnd))):
+                return {"elements": [], "observationComplete": False}
+            return {"elements": elements, "observationComplete": not self.last_tree_truncated,
+                    "activeWindowSource": "foreground", "activeWindowProcessId": info.get("processId")}
+        finally:
+            (self.node_cache, self.active_window_info, self.last_tree_truncated,
+             self.last_target_window_handle, self.last_target_window_info) = saved
 
     def handle_get_screen_state(self, command):
         payload = command.get("payload", {})
@@ -189,12 +293,16 @@ class DesktopAgent:
         name = str(command.get("payload", {}).get("appName") or "").strip()
         if not name:
             raise ValueError("open_app requires appName")
+        # Windows may give a newly launched app focus before we activate it.
+        # Release any earlier automation pin even on that fast path.
+        self._release_automation_topmost()
         # Refresh per request so an installation/removal cannot leave stale identities.
         apps = discover_windows_apps()
         result = open_verified_app(
             name, apps,
             windows=lambda: self._snapshot_top_level_windows(include_minimized=True),
-            activate=lambda hwnd: self._activate_window(hwnd, restore_if_minimized=True),
+            activate=lambda hwnd: self._activate_window(
+                hwnd, restore_if_minimized=True, persist_topmost=False),
             describe=self._describe_window, is_foreground=self._is_foreground_window,
         )
         window = result["window"]
@@ -202,36 +310,88 @@ class DesktopAgent:
         self.last_target_window_info = window
         self.send_response(command.get("id"), success=True, data=result)
 
+    def _require_input_focus(self, focus_id):
+        # Check the actual control again at dispatch, after the Dart-side scan.
+        if not focus_id:
+            return
+        control = self.node_cache.get(focus_id)
+        hwnd = self.active_window_info.get("handle") or self.active_window_info.get("hwnd")
+        if (control is None or not self._safe_attr(control, "HasKeyboardFocus", False)
+                or not self._safe_attr(control, "IsEnabled", False)
+                or self._safe_attr(control, "IsOffscreen", True)
+                or (hwnd and not self._is_foreground_window(hwnd))):
+            raise RuntimeError("Selected input field lost focus. Typing stopped.")
+
     def handle_execute_action(self, command):
         payload = command.get("payload", {})
         action_type = payload.get("type")
         started = time.monotonic()
+        action_result = {}
 
         try:
             if action_type == "wait":
-                duration_ms = int(payload.get("durationMs") or 1000)
-                time.sleep(max(0, min(duration_ms, 10000)) / 1000.0)
+                requested = payload.get("durationMs")
+                duration_ms = 1000 if requested is None else int(requested)
+                if duration_ms < 0:
+                    raise ValueError("Wait duration cannot be negative")
+                time.sleep(min(duration_ms, 10000) / 1000.0)
             elif action_type in ("click", "double_click", "right_click"):
                 clicks = 2 if action_type == "double_click" else 1
                 button = "right" if action_type == "right_click" else payload.get("button") or "left"
                 self._click(payload, clicks=clicks, button=button)
-            elif action_type == "drag":
+            elif action_type in ("drag", "touch_swipe", "wheel_swipe"):
                 self._drag(payload)
             elif action_type == "type":
+                text = payload.get("text")
+                if not isinstance(text, str) or not text:
+                    raise ValueError("Type requires nonempty text")
                 if self._has_start_target(payload):
                     self._click(payload, clicks=1, button="left")
                     time.sleep(0.1)
+                if payload.get("requiredFocusId"):
+                    self._require_input_focus(payload["requiredFocusId"])
                 if payload.get("replace"):
                     pyautogui.hotkey("ctrl", "a")
                     time.sleep(0.05)
-                self._type_text(str(payload.get("text") or ""))
+                    if payload.get("requiredFocusId"):
+                        self._require_input_focus(payload["requiredFocusId"])
+                if (sys.platform == "win32" and payload.get("requiredFocusId")
+                        and str(self.active_window_info.get("className")).lower() == "notepad"
+                        and len(text) < 100):
+                    self._type_notepad_text(text, payload["requiredFocusId"])
+                else:
+                    self._type_text(text)
             elif action_type == "scroll":
-                self._scroll(payload)
-            elif action_type == "hotkey":
-                keys = payload.get("keys") or []
-                if not keys:
-                    raise ValueError("hotkey requires keys")
-                pyautogui.hotkey(*[str(k).lower() for k in keys])
+                action_result = self._scroll(payload)
+            elif action_type in ("key_down", "key_up", "hotkey"):
+                raw = payload.get("keys")
+                if not isinstance(raw, list) or not raw or not all(isinstance(k, str) for k in raw):
+                    raise ValueError("Keyboard action requires a list of keys")
+                keys = [key.lower() for key in raw]
+                mapping = getattr(getattr(pyautogui, "platformModule", None), "keyboardMapping", None)
+                # Windows can list names for keys that have no virtual-key mapping.
+                if any(key not in pyautogui.KEYBOARD_KEYS or
+                       (isinstance(mapping, dict) and mapping.get(key) is None) for key in keys):
+                    raise ValueError("Unknown keyboard key")
+                held = []
+                try:
+                    if action_type == "hotkey":
+                        expected = payload.get("requiredWindowHandle")
+                        if expected is not None and not self._is_foreground_window(expected):
+                            raise RuntimeError("The target window lost focus. Keyboard input stopped.")
+                        if payload.get("requiredFocusId"):
+                            self._require_input_focus(payload["requiredFocusId"])
+                        pyautogui.hotkey(*keys)
+                    elif action_type == "key_down":
+                        for key in keys:
+                            pyautogui.keyDown(key, _pause=False)
+                            held.append(key)
+                    else:
+                        held = keys
+                finally:
+                    if action_type == "key_up" or len(held) != len(keys):
+                        for key in reversed(held):
+                            pyautogui.keyUp(key, _pause=False)
             elif action_type == "launch_app":
                 self._launch_app(payload)
             elif action_type == "take_screenshot":
@@ -260,6 +420,7 @@ class DesktopAgent:
                 "durationMs": int((time.monotonic() - started) * 1000),
                 "mouseX": mouse_x,
                 "mouseY": mouse_y,
+                **action_result,
             })
         except Exception as exc:
             eprint(f"Action execution error: {exc}")
@@ -588,6 +749,15 @@ class DesktopAgent:
                 pass
             return control, self._control_window_info(control, source="foreground")
 
+        if payload.get("foregroundOnly"):
+            hwnd = self._get_foreground_top_level_hwnd()
+            if hwnd and self._is_automation_target_window(hwnd):
+                control = self._control_from_hwnd(hwnd)
+                if control:
+                    info = self._describe_window(hwnd) or {}
+                    return control, dict(info, handle=hwnd, source="foreground")
+            return None, {}
+
         preferred_hwnd = self._coerce_hwnd(
             payload.get("windowHandle") or payload.get("hwnd")
         )
@@ -779,7 +949,7 @@ class DesktopAgent:
             return True
         return False
 
-    def _activate_window(self, hwnd, restore_if_minimized=False):
+    def _activate_window(self, hwnd, restore_if_minimized=False, *, persist_topmost=True):
         hwnd = self._root_hwnd(hwnd)
         if not hwnd or not self._is_automation_target_window(hwnd, allow_minimized=restore_if_minimized):
             return False
@@ -795,7 +965,8 @@ class DesktopAgent:
 
         self._allow_foreground_activation()
         user32.BringWindowToTop(hwnd)
-        self._pulse_alt_key()
+        # Alt can activate the destination's menu key tips even when UIA
+        # reports a focused document. Use the attached-thread fallback below.
         user32.SetForegroundWindow(hwnd)
         activated = self._is_foreground_window(hwnd)
 
@@ -821,7 +992,6 @@ class DesktopAgent:
                 user32.BringWindowToTop(hwnd)
                 user32.SetActiveWindow(hwnd)
                 user32.SetFocus(hwnd)
-                self._pulse_alt_key()
                 user32.SetForegroundWindow(hwnd)
                 activated = self._is_foreground_window(hwnd)
             finally:
@@ -831,7 +1001,14 @@ class DesktopAgent:
                     except Exception:
                         pass
 
-        frontmost = self._raise_window_to_front(hwnd, allow_persist_topmost=True)
+        if not self._is_foreground_window(hwnd):
+            # Windows sometimes defers the foreground request. If the
+            # standard activation paths failed, suppress Alt's menu gesture
+            # with Ctrl before retrying. Never release a user's held keys.
+            if not any(user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12)):
+                pyautogui.hotkey("alt", "ctrl")
+                user32.SetForegroundWindow(hwnd)
+        frontmost = self._raise_window_to_front(hwnd, allow_persist_topmost=persist_topmost)
         foreground = self._is_foreground_window(hwnd)
         kept_topmost = self.automation_topmost_window_handle == hwnd
         eprint(
@@ -844,17 +1021,6 @@ class DesktopAgent:
     def _allow_foreground_activation(self):
         try:
             ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
-        except Exception:
-            pass
-
-    def _pulse_alt_key(self):
-        if sys.platform != "win32":
-            return
-        try:
-            user32 = ctypes.windll.user32
-            user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU / Alt down
-            time.sleep(0.01)
-            user32.keybd_event(0x12, 0, 0x0002, 0)  # KEYEVENTF_KEYUP
         except Exception:
             pass
 
@@ -1111,6 +1277,22 @@ class DesktopAgent:
         except Exception:
             return False
 
+    @staticmethod
+    def _selection_state(control):
+        # Report only range coverage, never the selected content.
+        try:
+            if control.IsPassword:
+                return None
+            pattern = control.GetTextPattern()
+            ranges = pattern.GetSelection()
+            if not ranges or not ranges[0].GetText(1):
+                return "none"
+            if len(ranges) == 1 and ranges[0].Compare(pattern.DocumentRange):
+                return "all"
+            return "partial"
+        except Exception:
+            return None
+
     def _get_accessibility_tree(self, payload=None):
         """Walk the UIA tree and return actionable elements safely.
 
@@ -1124,10 +1306,17 @@ class DesktopAgent:
         elements = []
         node_id_counter = 0
         scan_deadline = time.monotonic() + 6.0
+        # Chrome may nest a page below several layers of browser UI. A
+        # truncated observation cannot establish absence to re-arm a trigger.
+        # Retain the same node and time budgets and the picker's depth limit.
+        max_depth = 32 if payload.get("foregroundOnly") else 14
         self.last_tree_truncated = False
 
         root = auto.GetRootControl()
         scan_root, scan_info = self._select_accessibility_scan_root(root, payload)
+        if not scan_root and payload.get("foregroundOnly"):
+            self.last_tree_truncated = True
+            return []
         if not scan_root:
             scan_root = root
             scan_info = self._control_window_info(root, source="desktopFallback")
@@ -1166,7 +1355,7 @@ class DesktopAgent:
             nonlocal node_id_counter
             if not control:
                 return
-            if depth > 14 or node_id_counter >= 350 or time.monotonic() >= scan_deadline:
+            if depth > max_depth or node_id_counter >= 350 or time.monotonic() >= scan_deadline:
                 self.last_tree_truncated = True
                 return
 
@@ -1184,12 +1373,27 @@ class DesktopAgent:
 
                     name = self._truncate(self._safe_attr(control, "Name", ""))
                     value = ""
+                    focused = bool(self._safe_attr(control, "HasKeyboardFocus", False))
+                    password = self._safe_attr(control, "IsPassword", False)
+                    # Plain documents, static text and focused buttons are not inputs.
+                    editable = control_type == auto.ControlType.EditControl
                     try:
-                        value_pattern = control.GetValuePattern()
+                        value_pattern = None if password else control.GetValuePattern()
                         if value_pattern:
+                            if is_focusable:
+                                editable = not value_pattern.IsReadOnly
                             value = self._truncate(value_pattern.Value)
                     except Exception:
                         pass
+                    # In a tabbed editor, titles are not evidence of the
+                    # active document's contents. RichEdit often exposes
+                    # TextPattern instead of ValuePattern.
+                    if focused and not password and not value and is_focusable:
+                        try:
+                            content = control.GetTextPattern().DocumentRange.GetText(101)
+                            value = self._truncate(content)
+                        except Exception:
+                            pass
 
                     if name or value or is_clickable or is_focusable or is_canvas_like:
                         is_clickable = is_clickable or is_canvas_like
@@ -1210,6 +1414,7 @@ class DesktopAgent:
 
                         self.node_cache[node_id] = control
                         self.node_cache[stable_id] = control
+                        selection = self._selection_state(control) if focused else None
 
                         elements.append({
                             "id": node_id,
@@ -1234,8 +1439,10 @@ class DesktopAgent:
                             },
                             "isClickable": is_clickable,
                             "isKeyboardFocusable": is_focusable,
+                            "isEditable": editable,
                             "isEnabled": bool(self._safe_attr(control, "IsEnabled", True)),
-                            "isFocused": bool(self._safe_attr(control, "HasKeyboardFocus", False)),
+                            "isFocused": focused,
+                            **({"selection": selection} if selection is not None else {}),
                             "isOffscreen": bool(self._safe_attr(control, "IsOffscreen", False)),
                             "value": value,
                         })
@@ -1319,51 +1526,548 @@ class DesktopAgent:
                 pass
 
     def _drag(self, payload):
-        self._prepare_mouse_action_window(payload)
-        points = self._resolve_drag_path(payload)
-        duration = int(payload.get("durationMs") or 350) / 1000.0
-        duration = max(0.1, min(duration, 5.0))
-        button = payload.get("button") or "left"
-        sampled_points = self._sample_path(points, max_step_px=6)
-        step_duration = max(0.005, duration / max(1, len(sampled_points) - 1))
+        permit = payload.get("swipePermit")
+        def check():
+            if permit and not os.path.isdir(permit):
+                raise InterruptedError("Swipe stopped")
 
-        start_x, start_y = sampled_points[0]
-        pyautogui.moveTo(start_x, start_y, duration=0.12)
-        time.sleep(0.08)
+        check()
+        mode = payload.get("type", "drag")
+        duration = payload.get("durationMs")
+        duration = 350 if duration is None else int(duration)
+        if permit and not 100 <= duration <= 5000:
+            raise ValueError("Swipe duration must be 100–5000 ms")
+        duration = max(100, min(duration, 5000)) / 1000
+        if permit and payload.get("x") is None:
+            if any(payload.get(k) is not None for k in ("y", "endX", "endY")):
+                raise ValueError("Incomplete swipe coordinates")
+            width, height = pyautogui.size()
+            dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0),
+                      "right": (1, 0)}[payload["direction"]]
+            distance = int(payload["amount"])
+            if distance <= 0:
+                raise ValueError("Swipe distance must be positive")
+            x, y = width // 2, height // 2
+            payload = dict(payload, x=x, y=y, endX=x + dx * distance,
+                           endY=y + dy * distance)
+        points = self._resolve_drag_path(payload)
+        if all(p == points[0] for p in points):
+            raise ValueError("Swipe Start and End must be different")
+        # A screen-picked swipe must not bring a previously inspected app
+        # over the coordinates the user selected.
+        if not permit:
+            self._prepare_mouse_action_window(payload)
+        check()
+        self._native_drag(points, payload.get("button") or "left", duration, mode, check)
+
+    @staticmethod
+    def _scroll_position(pattern, horizontal):
+        value = float(pattern.HorizontalScrollPercent if horizontal else pattern.VerticalScrollPercent)
+        if not math.isfinite(value) or not 0 <= value <= 100:
+            raise ValueError("The application does not expose a valid scroll position")
+        return value
+
+    def _find_scroll_container(self, x, y, horizontal, hwnd):
+        """Find the closest scrollable UIA ancestor, staying in the target window."""
         try:
-            self._native_drag(sampled_points, button=button, step_duration=step_duration)
-        except Exception as native_exc:
-            eprint(f"Native drag failed, falling back to pyautogui: {native_exc}")
-            pyautogui.mouseDown(x=start_x, y=start_y, button=button)
+            control = auto.ControlFromPoint(int(x), int(y))
+            for _ in range(24):
+                if control is None:
+                    break
+                handle = int(control.NativeWindowHandle or 0)
+                if handle and hwnd and self._root_hwnd(handle) != hwnd:
+                    break
+                try:
+                    pattern = control.GetPattern(auto.PatternId.ScrollPattern)
+                    scrollable = pattern and (pattern.HorizontallyScrollable if horizontal else pattern.VerticallyScrollable)
+                    if scrollable:
+                        before = self._scroll_position(pattern, horizontal)
+                        return {"pattern": pattern, "control": control, "before": before,
+                                "container": str(control.Name or control.ControlTypeName or "Scroll area")[:160]}
+                except Exception:
+                    pass  # Some providers expose a pattern but cannot read it.
+                if handle and hwnd and handle == hwnd:
+                    break
+                control = control.GetParentControl()
+        except Exception as exc:
+            eprint(f"Scroll accessibility inspection unavailable: {exc}")
+        return None
+
+    def _wait_scroll_position(self, pattern, horizontal, before, require_settled=False, settle_tolerance=0.001):
+        """Allow smooth scrolling to settle, with a bounded observation window."""
+        last = before
+        stable = 0
+        for _ in range(10):
+            time.sleep(0.08)
+            current = self._scroll_position(pattern, horizontal)
+            stable = stable + 1 if abs(current - last) < settle_tolerance else 0
+            last = current
+            if abs(current - before) > settle_tolerance and stable >= 2:
+                break
+        if require_settled and stable < 2:
+            raise RuntimeError("The app's scroll position did not settle before the observation deadline")
+        return last
+
+    @staticmethod
+    def _scroll_control_identity(control):
+        try:
+            return list(control.GetRuntimeId())
+        except Exception:
+            return None
+
+    def _capture_scroll_binding(self, x, y, horizontal=False):
+        """Bind newly picked markers to a live window and accessible panel."""
+        user32 = ctypes.windll.user32
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        hwnd = self._root_hwnd(user32.WindowFromPoint(wintypes.POINT(round(x), round(y))))
+        if not hwnd or not self._is_automation_target_window(hwnd):
+            raise RuntimeError("The scroll markers must be inside the target application")
+        info = self._describe_window(hwnd)
+        left, top, right, bottom = self._get_window_rect(hwnd)
+        binding = {"hwnd": int(hwnd), "processId": self._get_window_process_id(hwnd),
+                   "processName": info.get("processName", ""), "windowClass": self._get_window_class_name(hwnd),
+                   "windowRect": {"left": left, "top": top, "right": right, "bottom": bottom},
+                   "point": {"xRatio": (x - left) / max(1, right - left),
+                             "yRatio": (y - top) / max(1, bottom - top)}}
+        target = self._find_scroll_container(x, y, horizontal, hwnd)
+        panel = target["control"] if target else None
+        if panel is None:
             try:
-                for x, y in sampled_points[1:]:
-                    pyautogui.moveTo(x, y, duration=step_duration)
-                time.sleep(0.04)
-            finally:
-                pyautogui.mouseUp(button=button)
+                panel = auto.ControlFromPoint(round(x), round(y))
+                for _ in range(16):
+                    rect = panel.BoundingRectangle
+                    if (rect.width() >= 100 and rect.height() >= 100
+                            and panel.ControlTypeName in ("PaneControl", "DocumentControl", "ListControl",
+                                                          "TreeControl", "DataGridControl", "WindowControl")):
+                        break
+                    panel = panel.GetParentControl()
+                    if panel is None:
+                        break
+            except Exception:
+                panel = None
+        if panel is not None:
+            try:
+                rect = panel.BoundingRectangle
+                binding["panel"] = {"runtimeId": self._scroll_control_identity(panel),
+                                    "automationId": str(panel.AutomationId or ""),
+                                    "name": str(panel.Name or ""),
+                                    "controlType": str(panel.ControlTypeName or ""),
+                                    "bounds": {"left": rect.left - left, "top": rect.top - top,
+                                               "right": rect.right - left, "bottom": rect.bottom - top}}
+            except Exception:
+                pass
+        return binding
+
+    def _validate_scroll_binding(self, binding, x, y, window_rect=None):
+        """Never dispatch the next batch to a replacement/covered window."""
+        hwnd = int(binding["hwnd"])
+        user32 = ctypes.windll.user32
+        if (not user32.IsWindow(hwnd)
+                or self._get_window_process_id(hwnd) != int(binding["processId"])
+                or self._get_window_class_name(hwnd) != binding.get("windowClass")):
+            raise RuntimeError("The selected scroll window was closed or replaced. Pick its markers again.")
+        if window_rect and tuple(self._get_window_rect(hwnd)) != tuple(window_rect):
+            raise RuntimeError("The scroll window moved or resized during scrolling")
+        if not self._is_foreground_window(hwnd):
+            raise RuntimeError("The selected scroll window lost focus")
+        if self._root_hwnd(user32.WindowFromPoint(wintypes.POINT(round(x), round(y)))) != hwnd:
+            raise RuntimeError("Another window covers the selected scroll point")
+        saved_panel = binding.get("panel") or {}
+        panel_id = saved_panel.get("runtimeId")
+        if saved_panel:
+            control = auto.ControlFromPoint(round(x), round(y))
+            matches = []
+            for _ in range(24):
+                if control is None:
+                    break
+                current_id = self._scroll_control_identity(control)
+                saved_bounds = saved_panel.get("bounds")
+                bounds_match = False
+                if saved_bounds and window_rect:
+                    bounds = control.BoundingRectangle
+                    actual = (bounds.left, bounds.top, bounds.right, bounds.bottom)
+                    expected = (
+                        window_rect[0] + saved_bounds["left"],
+                        window_rect[1] + saved_bounds["top"],
+                        window_rect[0] + saved_bounds["right"],
+                        window_rect[1] + saved_bounds["bottom"],
+                    )
+                    bounds_match = all(abs(a - b) <= 2 for a, b in zip(actual, expected))
+
+                if current_id == panel_id and panel_id is not None:
+                    if saved_bounds and not bounds_match:
+                        raise RuntimeError("The selected scroll panel moved or resized. Pick its markers again.")
+                    return
+
+                current_type = str(control.ControlTypeName or "")
+                current_automation_id = str(control.AutomationId or "")
+                current_name = str(control.Name or "")
+                stable_identity_match = (
+                    (saved_panel.get("automationId") and
+                     current_automation_id == saved_panel.get("automationId")) or
+                    (saved_panel.get("name") and current_name == saved_panel.get("name"))
+                )
+                if (stable_identity_match and bounds_match and
+                        current_type == saved_panel.get("controlType")):
+                    matches.append((control, current_id))
+                if int(control.NativeWindowHandle or 0) == hwnd:
+                    break
+                control = control.GetParentControl()
+            if len(matches) == 1:
+                saved_panel["runtimeId"] = matches[0][1]
+                eprint("Scroll panel runtime ID refreshed using its saved accessibility identity and bounds")
+                return
+            raise RuntimeError("The selected scroll panel changed. Pick its markers again.")
+
+    def _prepare_scroll_target(self, payload):
+        binding = payload.get("scrollTarget")
+        if binding is not None:
+            try:
+                valid = (isinstance(binding, dict) and int(binding["hwnd"]) > 0
+                         and int(binding["processId"]) > 0
+                         and isinstance(binding["windowClass"], str)
+                         and all(math.isfinite(float(binding["point"][key]))
+                                 and 0 <= float(binding["point"][key]) <= 1
+                                 for key in ("xRatio", "yRatio"))
+                         and all(math.isfinite(float(binding["windowRect"][key]))
+                                 for key in ("left", "top", "right", "bottom")))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                raise ValueError("Scroll target binding is incomplete. Pick its markers again.")
+        user32 = ctypes.windll.user32
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        if binding:
+            hwnd = int(binding["hwnd"])
+            if (not user32.IsWindow(hwnd)
+                    or self._get_window_process_id(hwnd) != int(binding["processId"])
+                    or self._get_window_class_name(hwnd) != binding.get("windowClass")):
+                raise RuntimeError("The saved scroll window is no longer available. Pick its markers again.")
+            if not self._activate_window(hwnd, restore_if_minimized=True, persist_topmost=False):
+                raise RuntimeError("Could not focus the selected scroll window")
+            rect = self._get_window_rect(hwnd)
+            old = binding["windowRect"]
+            if abs((rect[2] - rect[0]) - (old["right"] - old["left"])) > 2 or abs((rect[3] - rect[1]) - (old["bottom"] - old["top"])) > 2:
+                raise RuntimeError("The selected scroll window was resized. Pick its markers again.")
+            x = rect[0] + binding["point"]["xRatio"] * (rect[2] - rect[0])
+            y = rect[1] + binding["point"]["yRatio"] * (rect[3] - rect[1])
+        else:
+            if self._has_start_target(payload):
+                x, y = self._resolve_point(payload)
+                if payload.get("targetStableId") or payload.get("targetIndex") is not None:
+                    hwnd = self._action_window_handle(payload)
+                else:
+                    hwnd = self._root_hwnd(user32.WindowFromPoint(wintypes.POINT(round(x), round(y))))
+            else:
+                x, y = pyautogui.position()
+                hwnd = self._root_hwnd(user32.GetForegroundWindow())
+            if not hwnd or not self._activate_window(hwnd, restore_if_minimized=True, persist_topmost=False):
+                raise RuntimeError("Could not focus the selected scroll window")
+            if payload.get("targetStableId") or payload.get("targetIndex") is not None:
+                x, y = self._resolve_point(payload)
+            rect = self._get_window_rect(hwnd)
+        time.sleep(0.08)
+        if not self._is_foreground_window(hwnd):
+            raise RuntimeError("Could not focus the selected scroll window")
+        pyautogui.moveTo(x, y, duration=0.08)
+        if binding is None:
+            binding = self._capture_scroll_binding(x, y, str(payload.get("direction")) in ("left", "right"))
+        self._validate_scroll_binding(binding, x, y, rect)
+        return x, y, hwnd, binding, rect
+
+    def _scroll_observation_rect(self, target, binding, window_rect, x, y):
+        left, top, right, bottom = window_rect
+        if target:
+            try:
+                r = target["control"].BoundingRectangle
+                left, top, right, bottom = r.left, r.top, r.right, r.bottom
+            except Exception:
+                pass
+        elif (binding.get("panel") or {}).get("bounds"):
+            r = binding["panel"]["bounds"]
+            left, top = window_rect[0] + r["left"], window_rect[1] + r["top"]
+            right, bottom = window_rect[0] + r["right"], window_rect[1] + r["bottom"]
+        # Stay away from fixed borders/scrollbars. Limit work without rescaling:
+        # a reported pixel is a captured physical screen pixel.
+        left, right = max(left + 12, window_rect[0], x - 550), min(right - 20, window_rect[2], x + 550)
+        top, bottom = max(top + 12, window_rect[1], y - 550), min(bottom - 20, window_rect[3], y + 550)
+        vl, vt, vr, vb = self._virtual_desktop_bounds()
+        left, top, right, bottom = max(left, vl), max(top, vt), min(right, vr), min(bottom, vb)
+        if right - left < 100 or bottom - top < 100:
+            return None
+        return tuple(int(v) for v in (left, top, right, bottom))
+
+    @staticmethod
+    def _capture_scroll_frame(rect):
+        if not rect:
+            return None
+        try:
+            import cv2
+            import numpy as np
+            left, top, right, bottom = rect
+            with mss() as capture:
+                shot = capture.grab({"left": left, "top": top, "width": right - left, "height": bottom - top})
+                return cv2.cvtColor(np.asarray(shot), cv2.COLOR_BGRA2GRAY)
+        except Exception as exc:
+            eprint(f"Scroll image observation unavailable: {exc}")
+            return None
+
+    @staticmethod
+    def _measure_scroll_frames(before, after, horizontal):
+        """Require several unique textured patches to agree on translation.
+
+        No screenshot hash/percentage is interpreted as physical distance. Low
+        texture, periodic rows, cross-axis motion and competing motion are rejected.
+        """
+        if before is None or after is None or before.shape != after.shape:
+            return None
+        import cv2
+        import numpy as np
+        height, width = before.shape
+        matches = []
+        for row, cy in enumerate(np.linspace(32, height - 33, 6).astype(int)):
+            for column, cx in enumerate(np.linspace(32, width - 33, 6).astype(int)):
+                patch = before[cy - 24:cy + 24, cx - 24:cx + 24]
+                if patch.shape != (48, 48) or float(patch.std()) < 12:
+                    continue
+                scores = cv2.matchTemplate(after, patch, cv2.TM_CCOEFF_NORMED)
+                _, score, _, point = cv2.minMaxLoc(scores)
+                if score < 0.94:
+                    continue
+                px, py = point
+                # A second equally good, distant match is a repeated texture,
+                # not a trustworthy anchor.
+                scores[max(0, py - 8):py + 9, max(0, px - 8):px + 9] = -1
+                if float(scores.max()) > score - 0.04:
+                    continue
+                dx, dy = px - (cx - 24), py - (cy - 24)
+                if abs(dy if horizontal else dx) > 2:
+                    continue
+                matches.append((-(dx if horizontal else dy), score, row, column))
+        if len(matches) < 3:
+            return None
+        # Fixed headers produce zero-motion patches; require a substantial,
+        # spatially distributed consensus for either movement or no movement.
+        best = max(matches, key=lambda item: sum(abs(item[0] - other[0]) <= 2 for other in matches))
+        consistent = [item for item in matches if abs(item[0] - best[0]) <= 2]
+        # A text list may occupy only one narrow column. Require spatial
+        # separation along the scrolling axis, not texture across blank space.
+        if (len(consistent) < 3 or len(consistent) < len(matches) * 0.65
+                or len({item[3 if horizontal else 2] for item in consistent}) < 2):
+            return None
+        return {"pixels": float(np.median([item[0] for item in consistent])),
+                "confidence": round(min(item[1] for item in consistent), 4),
+                "anchors": len(consistent)}
+
+    def _scroll_distance(self, target, horizontal, forward, distance, result, context=None):
+        """Bounded feedback controller. Native wheel never requires ScrollPattern."""
+        sign = 1 if forward else -1
+        tolerance = min(max(2.0, distance * 0.03), distance * 0.1)
+        result.update(requestedPx=distance, movedPx=0.0, measurement="visual_translation",
+                      tolerancePx=tolerance, driverAttempts=[], measurementConfidence=None,
+                      wheelSteps=0, wheelUnits=0, uiaSteps=0)
+        if context is None:
+            result.update(status="unverified", reason="A prepared on-screen target is required to measure native scroll distance.")
+            return result
+        binding, window_rect, rect = context
+        pattern = target["pattern"] if target else None
+        before_percent = target["before"] if target else None
+        if target:
+            result.update(container=target["container"], before=before_percent, after=before_percent, positionUnit="percent")
+        deadline = time.monotonic() + 12
+        frame = self._capture_scroll_frame(rect)
+        total, pixels_per_unit = 0.0, None
+        no_motion = 0
+        pending_units = 0
+        driver = "windows_wheel"
+        for attempt in range(40):
+            if time.monotonic() >= deadline:
+                break
+            try:
+                self._validate_scroll_binding(binding, result["targetX"], result["targetY"], window_rect)
+            except Exception as exc:
+                result.update(status="target_lost", reason=str(exc))
+                return result
+            previous_percent = None
+            if pattern:
+                try:
+                    previous_percent = self._scroll_position(pattern, horizontal)
+                    if (forward and previous_percent >= 99.99999) or (not forward and previous_percent <= 0.00001):
+                        result.update(status="boundary", reason="The selected panel reached its scroll boundary.")
+                        return result
+                except Exception:
+                    pass
+            remaining = distance - total * sign
+            extent = (rect[2] - rect[0] if horizontal else rect[3] - rect[1]) if rect else 400
+            budget = min(remaining, extent * 0.28)
+            # Probe one notch; subsequent fine deltas use observed travel only.
+            units = 120 if not pixels_per_unit else max(1, min(360, round(budget / pixels_per_unit)))
+            signed_units = units * (-1 if (forward != horizontal) else 1)
+            record = {"driver": driver, "wheelUnits": signed_units if driver == "windows_wheel" else 0}
+            result["driverAttempts"].append(record)
+            try:
+                if driver == "windows_wheel":
+                    self._send_mouse_event(0x1000 if horizontal else 0x0800, mouse_data=signed_units)
+                    result["wheelUnits"] += signed_units
+                    result["wheelSteps"] += units / 120
+                    pending_units += units
+                else:
+                    step = auto.ScrollAmount.SmallIncrement if forward else auto.ScrollAmount.SmallDecrement
+                    pattern.Scroll(step if horizontal else auto.ScrollAmount.NoAmount,
+                                   auto.ScrollAmount.NoAmount if horizontal else step, waitTime=0.08)
+                    result["uiaSteps"] += 1
+                result["backend"] = driver
+            except Exception as exc:
+                record["error"] = str(exc)
+                result.update(status="blocked_input", reason=f"Scroll input failed: {exc}")
+                return result
+            # Observe after motion settles. A changing frame is not itself
+            # evidence of scrolling; translation must still pass the observer.
+            time.sleep(0.12)
+            after_frame = self._capture_scroll_frame(rect)
+            settled = False
+            for _ in range(5):
+                time.sleep(0.08)
+                next_frame = self._capture_scroll_frame(rect)
+                stable = self._measure_scroll_frames(after_frame, next_frame, horizontal)
+                after_frame = next_frame
+                if stable is not None and abs(stable["pixels"]) <= 1:
+                    settled = True
+                    break
+            observation = self._measure_scroll_frames(frame, after_frame, horizontal) if settled else None
+            try:
+                self._validate_scroll_binding(binding, result["targetX"], result["targetY"], window_rect)
+            except Exception as exc:
+                result.update(status="target_lost", reason=str(exc))
+                return result
+            after_percent = None
+            if pattern:
+                try:
+                    after_percent = self._scroll_position(pattern, horizontal)
+                    result.update(after=after_percent, moved=after_percent - before_percent)
+                    record.update(beforePercent=previous_percent, afterPercent=after_percent)
+                except Exception as exc:
+                    record["observationError"] = str(exc)
+            if observation is None:
+                # Unknown travel is not zero travel. Keep the last confirmed
+                # portion separately without claiming it is the final distance.
+                result.update(status="unverified", movedPx=None, confirmedPx=total,
+                              reason="Scroll input was sent, but visible distance could not be measured confidently. Use Wheel notches for an input-only amount.")
+                return result
+            moved = observation["pixels"]
+            record.update(movedPx=moved, confidence=observation["confidence"])
+            total += moved
+            result.update(movedPx=total, measurementConfidence=observation["confidence"])
+            if moved * sign < -1:
+                result.update(status="wrong_direction", reason="Visible content moved opposite to the requested direction.")
+                return result
+            if abs(moved) <= 1:
+                no_motion += 1
+                if no_motion >= 2:
+                    if driver == "windows_wheel" and pattern and (previous_percent is None or after_percent == previous_percent):
+                        driver = "windows_uia_increment"
+                        no_motion = 0
+                    else:
+                        result.update(status="no_movement" if abs(total) <= 1 else "partial",
+                                      reason="No further movement could be observed in the selected panel.")
+                        return result
+            else:
+                no_motion = 0
+                if driver == "windows_wheel":
+                    pixels_per_unit = abs(moved) / pending_units
+                    if pending_units == 120 and "calibratedStepPx" not in result:
+                        full_notch = pixels_per_unit * 120
+                        result["calibratedStepPx"] = full_notch
+                        tolerance = max(tolerance, min(full_notch / 2, distance * 0.1))
+                        result["tolerancePx"] = tolerance
+                    pending_units = 0
+            frame = after_frame
+            progress = total * sign
+            if progress > 0 and abs(progress - distance) <= tolerance:
+                result.update(status="verified", verified=True)
+                return result
+            if progress > distance + tolerance:
+                result.update(status="partial", reason=f"The app's scroll increment overshot the requested distance ({progress:.0f}px observed).")
+                return result
+        result.update(status="partial" if abs(total) > 1 else "no_movement",
+                      reason="Stopped at the bounded scroll attempt/time limit.")
+        return result
 
     def _scroll(self, payload):
-        self._prepare_mouse_action_window(payload)
-        if self._has_start_target(payload):
-            x, y = self._resolve_point(payload)
-            pyautogui.moveTo(x, y, duration=0.08)
-
         direction = str(payload.get("direction") or "down").lower()
+        if direction not in ("up", "down", "left", "right"):
+            raise ValueError(f"Unsupported scroll direction: {direction}")
+        horizontal = direction in ("left", "right")
+        forward = direction in ("down", "right")
+        distance = payload.get("scrollDistancePx")
+        if distance is not None:
+            if isinstance(distance, bool):
+                raise ValueError("Scroll distance must be a finite number between 1 and 100000 pixels")
+            distance = float(distance)
+            if not math.isfinite(distance) or not 1 <= distance <= 100000:
+                raise ValueError("Scroll distance must be a finite number between 1 and 100000 pixels")
         amount = int(payload.get("amount") or 600)
         wheel_clicks = max(1, min(20, round(abs(amount) / 120)))
-
-        if direction == "down":
-            pyautogui.scroll(-wheel_clicks)
-        elif direction == "up":
-            pyautogui.scroll(wheel_clicks)
-        elif direction in ("left", "right"):
-            clicks = -wheel_clicks if direction == "left" else wheel_clicks
-            try:
-                pyautogui.hscroll(clicks)
-            except AttributeError:
-                pyautogui.scroll(clicks)  # fallback for older pyautogui
+        # Windows wheel deltas are units, with 120 units per full wheel notch.
+        # PyAutoGUI 0.9.54 passes its scroll argument directly to mouse_event.
+        signed_units = wheel_clicks * 120 * (-1 if direction in ("down", "left") else 1)
+        hwnd, binding, window_rect = None, None, None
+        if sys.platform == "win32":
+            x, y, hwnd, binding, window_rect = self._prepare_scroll_target(payload)
         else:
-            raise ValueError(f"Unsupported scroll direction: {direction}")
+            x, y = self._resolve_point(payload) if self._has_start_target(payload) else pyautogui.position()
+            pyautogui.moveTo(x, y, duration=0.08)
+
+        target = self._find_scroll_container(x, y, horizontal, hwnd) if sys.platform == "win32" else None
+        result = {"status": "unverified", "verified": False, "backend": "windows_wheel" if sys.platform == "win32" else "wheel",
+                  "direction": direction, "wheelSteps": wheel_clicks, "wheelUnits": 0,
+                  "uiaSteps": 0, "targetX": x, "targetY": y}
+        if binding:
+            result["targetBinding"] = binding
+        if distance is not None:
+            result["wheelSteps"] = 0
+            if sys.platform != "win32":
+                result.update(requestedPx=distance, movedPx=0, reason="Measured native distance is available on Windows. Use Wheel steps on this platform.")
+                return result
+            rect = self._scroll_observation_rect(target, binding, window_rect, x, y)
+            return self._scroll_distance(target, horizontal, forward, distance, result, (binding, window_rect, rect))
+        if target:
+            before = target["before"]
+            result.update(container=target["container"], before=before, after=before, positionUnit="percent")
+
+        # Wheel-count mode promises an input amount, not a measured distance.
+        # An ancestor's ScrollPattern can stay at 0 while an inner editor moves.
+        # Do not block or duplicate the requested input based on that metric.
+        if sys.platform == "win32":
+            self._send_mouse_event(0x1000 if horizontal else 0x0800, mouse_data=signed_units)
+        elif horizontal:
+            pyautogui.hscroll(wheel_clicks if forward else -wheel_clicks)
+        else:
+            pyautogui.scroll(-wheel_clicks if forward else wheel_clicks)
+        result["wheelUnits"] = signed_units
+        if sys.platform == "win32":
+            try:
+                self._validate_scroll_binding(binding, x, y, window_rect)
+            except Exception as exc:
+                result.update(status="target_lost", reason=str(exc))
+                return result
+        if not target:
+            result["reason"] = "The application does not expose a readable scroll position through Windows accessibility. Input was sent; movement is unverified."
+            return result
+
+        pattern = target["pattern"]
+        try:
+            after = self._wait_scroll_position(pattern, horizontal, before)
+            result.update(after=after)
+            if (after - before) * (1 if forward else -1) > 0.001:
+                result.update(status="verified", verified=True, moved=after - before)
+            else:
+                result.update(status="unverified", reason="Requested wheel input was sent. The accessibility position did not confirm movement; it may describe a different or stationary parent panel.")
+        except Exception as exc:
+            result.update(status="unverified", reason=f"Scroll position could not be verified after input: {exc}")
+        return result
 
     def _take_screenshot(self, payload):
         """Capture full screen via mss and save to Pictures/Autonion Screenshots/."""
@@ -1385,6 +2089,29 @@ class DesktopAgent:
         digest = hashlib.sha256(Path(filepath).read_bytes()).hexdigest()
         eprint(f"Screenshot saved: {filepath}")
         return {"filepath": filepath, "verified": True, "sha256": digest}
+
+    def _type_notepad_text(self, text, focus_id):
+        # Replace just the selection in one undoable edit. This avoids races
+        # with clipboard sync and with queued Unicode key events in Notepad.
+        control = self.node_cache.get(focus_id)
+        hwnd = self._coerce_hwnd(self._safe_attr(control, "NativeWindowHandle", 0))
+        if not hwnd or self._root_hwnd(hwnd) != self.active_window_info.get("handle"):
+            raise RuntimeError("Could not confirm the focused Notepad editor window.")
+        kind = self._get_window_class_name(hwnd).lower()
+        if kind != "edit" and not kind.startswith("richedit"):
+            raise RuntimeError("The focused Notepad control is not a text editor.")
+        if "\x00" in text:
+            raise ValueError("A text edit cannot contain a null character.")
+        value = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+        self._require_input_focus(focus_id)
+        result = ctypes.c_size_t()
+        # EM_REPLACESEL, wParam=TRUE, SMTO_ABORTIFHUNG. A timeout leaves
+        # delivery uncertain, so never fall back to pasting a second time.
+        sent = ctypes.windll.user32.SendMessageTimeoutW(
+            wintypes.HWND(hwnd), 0x00C2, 1, ctypes.c_wchar_p(value),
+            0x0002, 1500, ctypes.byref(result))
+        if not sent:
+            raise RuntimeError("Notepad did not confirm the text edit.")
 
     def _type_text(self, text):
         if not text:
@@ -1418,7 +2145,8 @@ class DesktopAgent:
         hwnd = self._action_window_handle(payload, end=end)
         if not hwnd:
             return
-        activated = self._activate_window(hwnd, restore_if_minimized=True)
+        # Clicking a control must not pin the app over the next task.
+        activated = self._activate_window(hwnd, restore_if_minimized=True, persist_topmost=False)
         if activated:
             time.sleep(0.08)
         else:
@@ -1524,7 +2252,8 @@ class DesktopAgent:
                     raise ValueError("drag path point is missing x or y")
                 x = int(round(float(x)))
                 y = int(round(float(y)))
-                x, y = self._map_screenshot_point_if_needed(x, y)
+                if payload.get("coordinateSpace") != "screen":
+                    x, y = self._map_screenshot_point_if_needed(x, y)
                 self._assert_point_in_virtual_desktop(x, y)
                 points.append((x, y))
             if len(points) < 2:
@@ -1533,41 +2262,93 @@ class DesktopAgent:
 
         return [self._resolve_point(payload), self._resolve_point(payload, end=True)]
 
-    def _sample_path(self, points, max_step_px=6):
-        sampled = [points[0]]
-        for start, end in zip(points, points[1:]):
-            start_x, start_y = start
-            end_x, end_y = end
-            dx = end_x - start_x
-            dy = end_y - start_y
-            distance = max(abs(dx), abs(dy))
-            steps = max(1, int(distance / max_step_px))
-            for step in range(1, steps + 1):
-                t = step / steps
-                sampled.append((
-                    int(round(start_x + dx * t)),
-                    int(round(start_y + dy * t)),
-                ))
-        return sampled
-
-    def _native_drag(self, points, button="left", step_duration=0.02):
-        if sys.platform != "win32":
-            raise RuntimeError("native drag is only available on Windows")
-        if len(points) < 2:
-            raise ValueError("native drag requires at least two points")
-
-        down_flag, up_flag = self._native_button_flags(button)
-        start_x, start_y = points[0]
-        self._send_mouse_move(start_x, start_y)
-        time.sleep(0.06)
-        self._send_mouse_event(down_flag)
+    def _native_drag(self, points, button, duration, mode, check):
+        # Use absolute deadlines to avoid accumulating per-frame sleep overhead.
+        x0, y0 = points[0]
+        dx, dy = points[-1][0] - x0, points[-1][1] - y0
+        wheel = mode == "wheel_swipe"
+        touch = mode == "touch_swipe"
+        frames = max(2, len(points) - 1, round(duration * 100))
+        horizontal = abs(dx) > abs(dy)
+        delta = -dx if horizontal else dy
+        units = (1 if delta > 0 else -1) * max(1, round(abs(delta) / 120)) * 120
+        sent = 0
+        last = points[0]
+        if touch:
+            inject = self._touch_injector()
+            check()
+            inject(last, 0x10006)  # DOWN | INRANGE | INCONTACT
+        else:
+            down, up = self._native_button_flags(button)
+            self._send_mouse_move(x0, y0)
+            check()
+            if not wheel:
+                self._send_mouse_event(down)
+        completed = False
         try:
-            for x, y in points[1:]:
-                self._send_mouse_move(x, y)
-                time.sleep(step_duration)
-            time.sleep(0.04)
+            start = time.monotonic()
+            for i in range(1, frames + 1):
+                check()
+                remaining = start + duration * i / frames - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                check()
+                if wheel:
+                    target = round(units * i / frames)
+                    if target != sent:
+                        self._send_mouse_event(0x1000 if horizontal else 0x0800,
+                                               mouse_data=target - sent)
+                        sent = target
+                    continue
+                pos = (len(points) - 1) * i / frames
+                j = min(int(pos), len(points) - 2)
+                point = tuple(round(a + (b - a) * (pos - j))
+                              for a, b in zip(points[j], points[j + 1]))
+                if touch:
+                    inject(point, 0x20006)  # UPDATE
+                elif point != last:
+                    self._send_mouse_move(*point)
+                last = point
+            completed = True
         finally:
-            self._send_mouse_event(up_flag)
+            if touch:
+                inject(last, 0x40000 if completed else 0x48000)  # UP, optionally CANCELED
+            elif not wheel:
+                self._send_mouse_event(up)
+
+    def _touch_injector(self):
+        # POINTER_INFO followed by the touch-specific POINTER_TOUCH_INFO fields.
+        uint = wintypes.UINT
+        class Contact(ctypes.Structure):
+            _fields_ = [
+                ("kind", uint), ("id", uint), ("frame", uint), ("flags", uint),
+                ("device", wintypes.HANDLE), ("window", wintypes.HWND),
+                ("pixel", wintypes.POINT), ("metric", wintypes.POINT),
+                ("raw", wintypes.POINT), ("raw_metric", wintypes.POINT),
+                ("time", uint), ("history", uint), ("data", wintypes.INT),
+                ("keys", uint), ("counter", ctypes.c_uint64), ("button", uint),
+                ("padding", uint),  # POINTER_INFO is aligned to 8 bytes
+                ("touch_flags", uint), ("mask", uint), ("area", wintypes.RECT),
+                ("area_raw", wintypes.RECT), ("orientation", uint), ("pressure", uint)]
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        if not getattr(self, "_touch_ready", False):
+            if not user.InitializeTouchInjection(1, 3):
+                raise ctypes.WinError(ctypes.get_last_error(), 'InitializeTouchInjection failed')
+            self._touch_ready = True
+
+        def inject(point, flags):
+            x, y = point
+            contact = Contact(kind=2, id=0, flags=flags, pixel=wintypes.POINT(x, y),
+                              mask=7, area=wintypes.RECT(x-2, y-2, x+2, y+2),
+                              orientation=90, pressure=512)
+            for attempt in range(5):
+                if user.InjectTouchInput(1, ctypes.byref(contact)):
+                    return
+                error = ctypes.get_last_error()
+                if error != 21 or attempt == 4:  # ERROR_NOT_READY
+                    raise ctypes.WinError(error, f'InjectTouchInput failed at {flags:#x} ({ctypes.sizeof(contact)} bytes)')
+                time.sleep(.002)
+        return inject
 
     def _native_button_flags(self, button):
         normalized = str(button or "left").lower()
@@ -1943,6 +2724,9 @@ class DesktopAgent:
         Enter/Space or the Confirm button.  Esc or right-click cancels.
         """
         cmd_id = command.get("id")
+        is_scroll = command.get("action") == "select_scroll_points"
+        action_label = "SCROLL" if is_scroll else "SWIPE"
+        initial = (command.get("payload") or {}).get("initialPoints")
 
         try:
             from PIL import Image, ImageTk
@@ -1966,6 +2750,19 @@ class DesktopAgent:
             phase = {"value": "start"}  # "start" -> "end" -> "adjust"
             start_pt = {"x": 0, "y": 0}
             end_pt = {"x": 0, "y": 0}
+            if is_scroll and isinstance(initial, dict):
+                try:
+                    sx, sy, ex, ey = (float(initial[k]) for k in ("startX", "startY", "endX", "endY"))
+                    if (all(math.isfinite(v) for v in (sx, sy, ex, ey))
+                            and screen_left <= sx < screen_left + screen_width
+                            and screen_left <= ex < screen_left + screen_width
+                            and screen_top <= sy < screen_top + screen_height
+                            and screen_top <= ey < screen_top + screen_height):
+                        start_pt.update(x=round(sx - screen_left), y=round(sy - screen_top))
+                        end_pt.update(x=round(ex - screen_left), y=round(ey - screen_top))
+                        phase["value"] = "adjust"
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass  # A changed monitor layout or invalid points starts a fresh pick.
             marker_radius = 18
             dragging = {"item": None, "which": None}
 
@@ -1997,10 +2794,10 @@ class DesktopAgent:
             )
 
             # -- hint banner ------------------------------------------------
-            hint_bg = canvas.create_rectangle(18, 18, 520, 58, fill="#111827", outline="#38bdf8", width=1)
+            hint_bg = canvas.create_rectangle(18, 18, min(700, screen_width - 260), 78, fill="#111827", outline="#38bdf8", width=1)
             hint_text_id = canvas.create_text(
-                32, 38, text="Click to place SWIPE START point. Esc cancels.",
-                fill="white", anchor="w", font=("Segoe UI", 12, "bold"),
+                32, 48, text=f"Click to place {action_label} START point. Esc cancels.",
+                fill="white", anchor="w", font=("Segoe UI", 12, "bold"), width=max(200, min(650, screen_width - 310)),
             )
 
             # -- drawing helpers --------------------------------------------
@@ -2050,6 +2847,25 @@ class DesktopAgent:
                     fill="#38bdf8", width=3, dash=(8, 4),
                 )
 
+                # Wheel input is aimed at the midpoint; this is not a mouse drag.
+                if is_scroll:
+                    mx, my = (sx + ex) / 2, (sy + ey) / 2
+                    dx, dy = ex - sx, ey - sy
+                    if dx == 0 and dy == 0:
+                        direction = "MOVE MARKERS APART"
+                    elif abs(dx) > abs(dy):
+                        direction = "RIGHT" if dx > 0 else "LEFT"
+                    else:
+                        direction = "DOWN" if dy > 0 else "UP"
+                    arrow_ids.append(canvas.create_oval(
+                        mx - 7, my - 7, mx + 7, my + 7,
+                        outline="#fbbf24", fill="#fbbf24", width=2,
+                    ))
+                    arrow_ids.append(canvas.create_text(
+                        mx + 16, my, text=f"WHEEL TARGET · {direction}", anchor="w",
+                        fill="#fbbf24", font=("Segoe UI", 11, "bold"),
+                    ))
+
                 # arrowhead
                 dx = ex - sx
                 dy = ey - sy
@@ -2081,7 +2897,7 @@ class DesktopAgent:
                 start_marker_ids.extend(
                     draw_marker(start_pt["x"], start_pt["y"], "START", "#22c55e", "start_marker")
                 )
-                if phase["value"] in ("end", "adjust"):
+                if phase["value"] == "adjust":
                     end_marker_ids.extend(
                         draw_marker(end_pt["x"], end_pt["y"], "END", "#ef4444", "end_marker")
                     )
@@ -2094,7 +2910,8 @@ class DesktopAgent:
                 confirm_btn_ids.clear()
 
                 canvas.itemconfig(hint_text_id,
-                    text="Drag markers to adjust. Enter/Space to confirm. Esc cancels.")
+                    text=("Drag Start/End. Yellow dot aims the wheel. Enter to confirm; Esc cancels."
+                          if is_scroll else "Drag markers to adjust. Enter/Space to confirm. Esc cancels."))
 
                 # confirm button
                 bx, by = screen_width - 240, 28
@@ -2151,7 +2968,7 @@ class DesktopAgent:
                     start_pt["y"] = y
                     phase["value"] = "end"
                     canvas.itemconfig(hint_text_id,
-                        text="Click to place SWIPE END point.")
+                        text=f"Click to place {action_label} END point.")
                     update_markers()
                 elif phase["value"] == "end":
                     end_pt["x"] = x
@@ -2162,15 +2979,13 @@ class DesktopAgent:
 
             def on_drag(event):
                 if dragging["item"] == "start":
-                    start_pt["x"] = max(0, min(event.x, screen_width))
-                    start_pt["y"] = max(0, min(event.y, screen_height))
+                    start_pt["x"] = max(0, min(event.x, screen_width - 1))
+                    start_pt["y"] = max(0, min(event.y, screen_height - 1))
                     update_markers()
-                    draw_arrow_line()
                 elif dragging["item"] == "end":
-                    end_pt["x"] = max(0, min(event.x, screen_width))
-                    end_pt["y"] = max(0, min(event.y, screen_height))
+                    end_pt["x"] = max(0, min(event.x, screen_width - 1))
+                    end_pt["y"] = max(0, min(event.y, screen_height - 1))
                     update_markers()
-                    draw_arrow_line()
 
             def on_release(event):
                 dragging["item"] = None
@@ -2178,6 +2993,9 @@ class DesktopAgent:
             def confirm(event=None):
                 nonlocal result
                 if phase["value"] != "adjust":
+                    return
+                if start_pt == end_pt:
+                    canvas.itemconfig(hint_text_id, text="Move Start and End apart to choose a direction.")
                     return
                 result = {
                     "cancelled": False,
@@ -2199,13 +3017,34 @@ class DesktopAgent:
             root.bind("<Return>", confirm)
             root.bind("<space>", confirm)
 
+            if phase["value"] == "adjust":
+                update_markers()
+                show_confirm_ui()
+
             root.deiconify()
+            if sys.platform == "win32":
+                # Tk negative geometry offsets are relative to the right/bottom
+                # edge. Use absolute virtual-desktop coordinates on Windows.
+                root.update_idletasks()
+                hwnd = ctypes.windll.user32.GetAncestor(root.winfo_id(), 2) or root.winfo_id()
+                ctypes.windll.user32.SetWindowPos(
+                    hwnd, -1, screen_left, screen_top, screen_width, screen_height, 0x0010,
+                )
             root.focus_force()
             root.mainloop()
             try:
                 root.destroy()
             except Exception:
                 pass
+
+            if (is_scroll and command.get("payload", {}).get("bindTarget", True)
+                    and not result.get("cancelled") and sys.platform == "win32"):
+                # Resolve the underlying app only after the picker has gone.
+                time.sleep(0.1)
+                sx, sy = result["startX"], result["startY"]
+                ex, ey = result["endX"], result["endY"]
+                result["targetBinding"] = self._capture_scroll_binding(
+                    (sx + ex) / 2, (sy + ey) / 2, abs(ex - sx) > abs(ey - sy))
 
             self.send_response(cmd_id, success=True, data=result)
         except Exception as exc:
@@ -2549,6 +3388,8 @@ class DesktopAgent:
         search_region = payload.get("searchRegion")
 
         try:
+            if type(threshold) not in (int, float) or not 0.5 <= threshold <= 1.0:
+                raise ValueError("Visual match threshold must be between 0.5 and 1.0")
             import cv2
             import numpy as np
 
@@ -2559,15 +3400,21 @@ class DesktopAgent:
                 screen_img = np.array(screenshot)
                 screen_img = cv2.cvtColor(screen_img, cv2.COLOR_BGRA2BGR)
 
-            # Optionally crop to search region
+            # MSS returns pixels relative to the virtual desktop. UIA, flow
+            # search regions and clicks use absolute screen coordinates.
+            rx, ry = monitor["left"], monitor["top"]
             if search_region:
-                rx = search_region.get("x", 0)
-                ry = search_region.get("y", 0)
-                rw = search_region.get("width", screen_img.shape[1])
-                rh = search_region.get("height", screen_img.shape[0])
-                screen_img = screen_img[ry:ry+rh, rx:rx+rw]
-            else:
-                rx, ry = 0, 0
+                height, width = screen_img.shape[:2]
+                x = int(search_region.get("x", rx)) - rx
+                y = int(search_region.get("y", ry)) - ry
+                right = min(width, x + int(search_region.get("width", width)))
+                bottom = min(height, y + int(search_region.get("height", height)))
+                x, y = max(0, x), max(0, y)
+                if right <= x or bottom <= y:
+                    raise ValueError("Visual search region is outside the desktop or empty")
+                screen_img = screen_img[y:bottom, x:right]
+                rx += x
+                ry += y
 
             # Load template
             if not os.path.exists(template_path):
@@ -2581,6 +3428,12 @@ class DesktopAgent:
                                    error=f"Failed to read template: {template_path}")
                 return
 
+            if any(t > s for t, s in zip(template.shape[:2], screen_img.shape[:2])):
+                raise ValueError("Visual template is larger than the search region")
+            # Normalized correlation is undefined when every channel is
+            # constant. OpenCV may return a perfect match at every location.
+            if not np.any(np.ptp(template, axis=(0, 1))):
+                raise ValueError("Template has no contrast. Capture an area with distinct features.")
             # Run template matching
             result = cv2.matchTemplate(screen_img, template, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(result)
@@ -4868,12 +5721,12 @@ class DesktopAgent:
             self.send_response(cmd_id, success=False, error=str(exc))
 
     def _capture_screenshot(self, tier):
-        if tier == "accessibilityOnly":
-            self.last_screenshot_info = {}
+        self.last_screenshot_info = {}
+        self.pending_capture_bounds = None
+        if tier not in ("treeWithThumbnail", "treeWithFullScreenshot"):
             return {}
 
         errors = []
-        self.pending_capture_bounds = None
         for source, capture in (
             ("mss", self._capture_with_mss),
             ("pyautogui", self._capture_with_pyautogui),

@@ -109,6 +109,7 @@ class ConnectionProvider extends ChangeNotifier {
   PendingPairing? _activePairing;
 
   bool get isRunning => _isRunning;
+  String? get comparisonCode => _ws.comparisonCode;
   int? get port => _port;
   DeviceInfoService get deviceInfo => _deviceInfo;
   WebSocketService get ws => _ws;
@@ -121,7 +122,21 @@ class ConnectionProvider extends ChangeNotifier {
   String? get companionWarning => _companionWarning;
   String? get companionVersion => _companionVersion;
 
+  final Future<String?> Function()? preloginFingerprint;
+
+  Future<Map<String, String>> _helperTrust() async {
+    if (_ws.tlsFingerprint == null || preloginFingerprint == null) return {};
+    final pin = await preloginFingerprint!();
+    if (pin == null ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(pin) ||
+        pin == _ws.tlsFingerprint) {
+      return {};
+    }
+    return {'prelogin_tls_sha256': pin};
+  }
+
   ConnectionProvider({
+    this.preloginFingerprint,
     required LoggingService loggingService,
     required WebSocketService webSocketService,
     required DiscoveryService discoveryService,
@@ -185,6 +200,7 @@ class ConnectionProvider extends ChangeNotifier {
       _log.info('APP', 'WebSocket Server started on port $_port');
 
       // 2. Start mDNS Advertising
+      _discovery.tlsFingerprint = _ws.tlsFingerprint;
       await _discovery.startAdvertising(_port!);
       _log.info(
         'APP',
@@ -291,7 +307,7 @@ class ConnectionProvider extends ChangeNotifier {
           _companionWarning =
               'Connected Android app appears to be outdated. '
               'Update to v${AppConfig.minRequiredCompanionVersion}+ for full compatibility '
-              '(Flows, clipboard sync control).';
+              '(secure Windows sign-in and local models).';
           _log.warn('APP', _companionWarning!);
           notifyListeners();
         }
@@ -403,7 +419,7 @@ class ConnectionProvider extends ChangeNotifier {
         _companionWarning =
             'Connected Android app v$version is outdated. '
             'Update to v${AppConfig.minRequiredCompanionVersion}+ for full compatibility '
-            '(Flows, clipboard sync control).';
+            '(secure Windows sign-in and local models).';
         _log.warn('APP', _companionWarning!);
       } else {
         _companionWarning = null;
@@ -437,7 +453,13 @@ class ConnectionProvider extends ChangeNotifier {
     );
 
     if (_ws.getClientSession(client) != session) return;
-    if (isPaired) {
+    // Legacy records have a single credential shared with the sign-in helper.
+    // Require a fresh PIN once to establish a dedicated TLS credential.
+    if (isPaired &&
+        (_ws.tlsFingerprint == null ||
+            _pairedDevices.getDeviceById(deviceId)?.preloginSecret != null)) {
+      final helperTrust = await _helperTrust();
+      if (_ws.getClientSession(client) != session) return;
       _ws.markClientAuthenticated(
         client,
         deviceId: deviceId,
@@ -453,12 +475,14 @@ class ConnectionProvider extends ChangeNotifier {
         'agent_name': _deviceInfo.deviceName,
         'version': AppConfig.appVersion,
         'min_companion_version': AppConfig.minRequiredCompanionVersion,
+        ...helperTrust,
         'timestamp': DateTime.now().toIso8601String(),
         'server_info': {
           'port': _ws.activePort,
           'clients': _ws.authenticatedClientsCount,
         },
       });
+      _ws.sendOllamaAccess(session);
       return;
     }
 
@@ -579,6 +603,19 @@ class ConnectionProvider extends ChangeNotifier {
           ? deviceSecret
           : _activePairing!.deviceSecret;
 
+      final helperSecret = command['preloginSecret'] as String?;
+      if (_ws.tlsFingerprint != null &&
+          (secretToUse.length < 32 ||
+              helperSecret == null ||
+              helperSecret.length < 32 ||
+              helperSecret == secretToUse)) {
+        _ws.disconnectClient(
+          client,
+          code: 4003,
+          reason: 'Update your companion',
+        );
+        return;
+      }
       final acceptedPairing = _activePairing!;
       _activePairing?.expiryTimer.cancel();
 
@@ -586,6 +623,7 @@ class ConnectionProvider extends ChangeNotifier {
         id: deviceId,
         name: deviceName,
         secret: secretToUse,
+        preloginSecret: helperSecret,
         pairedAt: DateTime.now(),
         lastSeen: DateTime.now(),
         lastIp: session.remoteIp,
@@ -597,6 +635,8 @@ class ConnectionProvider extends ChangeNotifier {
         return;
       }
       _activePairing = null;
+      final helperTrust = await _helperTrust();
+      if (_ws.getClientSession(client) != session) return;
       _ws.markClientAuthenticated(
         client,
         deviceId: deviceId,
@@ -611,12 +651,14 @@ class ConnectionProvider extends ChangeNotifier {
         'agent_name': _deviceInfo.deviceName,
         'version': AppConfig.appVersion,
         'min_companion_version': AppConfig.minRequiredCompanionVersion,
+        ...helperTrust,
         'timestamp': DateTime.now().toIso8601String(),
         'server_info': {
           'port': _ws.activePort,
           'clients': _ws.authenticatedClientsCount,
         },
       });
+      _ws.sendOllamaAccess(session);
 
       notifyListeners();
     } else {
@@ -894,7 +936,10 @@ class ConnectionProvider extends ChangeNotifier {
     final aiNotifier = getIt<AiProviderNotifier>();
     var surface = intent.surface;
     if (surface == null) {
-      await run.wait(aiNotifier.ensureOllamaRunning());
+      _sendPromptResponse(transactionId, 'in_progress', 'Determining where to run the task...');
+      if (!await run.wait(aiNotifier.ensureOllamaRunning())) {
+        throw StateError('Ollama is unavailable. Check the configured host and port.');
+      }
       final ai = await _aiForRun(aiNotifier, run);
       final response = await run.wait(
         ai.chat([
@@ -948,11 +993,15 @@ class ConnectionProvider extends ChangeNotifier {
           );
         }
         final history = desktop.lastActionHistory;
+          // Range edits refer to this document only. Replaying just their
+          // insertion could overwrite a different selection in another file.
+          final replayable = history.every((entry) =>
+              entry['result'] is! Map || entry['result']['replayable'] != false);
         _sendPromptResponse(
           transactionId,
           'completed',
           'Desktop task completed and verified.',
-          data: history.isEmpty
+            data: history.isEmpty || !replayable
               ? null
               : {'action_history': jsonEncode(history)},
         );
@@ -969,7 +1018,9 @@ class ConnectionProvider extends ChangeNotifier {
       throw StateError('Browser extension could not be connected.');
     }
     run.check();
-    await run.wait(aiNotifier.ensureOllamaRunning());
+    if (!await run.wait(aiNotifier.ensureOllamaRunning())) {
+      throw StateError('Ollama is unavailable. Check the configured host and port.');
+    }
     await _handleBrowserPromptAgentic(
       prompt,
       transactionId,
@@ -1705,13 +1756,30 @@ RULES:
 
     try {
       final flowExec = getIt<FlowExecutionService>();
+      // Older clients identify the flow only. When supplied, a run ID
+      // also prevents a delayed Stop from cancelling a newer invocation.
+      final runId = command['runId']?.toString();
       if (flowExec.isRunning) {
+        if (flowId.isEmpty ||
+            flowExec.currentFlowId != flowId ||
+            (runId != null && runId != flowExec.currentRunId)) {
+          _sendFlowResponse(
+            transactionId,
+            flowId,
+            'failed',
+            'The requested flow or run is not active.',
+            isFinal: true,
+          );
+          return;
+        }
         flowExec.stopFlow();
         _sendFlowResponse(
           transactionId,
           flowId,
           'stopped',
           'Flow stopped by user.',
+          isFinal: true,
+          runId: flowExec.currentRunId,
         );
       } else {
         _sendFlowResponse(
@@ -1719,11 +1787,18 @@ RULES:
           flowId,
           'stopped',
           'No flow is currently running.',
+          isFinal: true,
         );
       }
     } catch (e) {
       _log.error('CMD', 'Flow stop error: $e');
-      _sendFlowResponse(transactionId, flowId, 'failed', 'Error: $e');
+      _sendFlowResponse(
+        transactionId,
+        flowId,
+        'failed',
+        'Error: $e',
+        isFinal: true,
+      );
     }
   }
 
@@ -1734,7 +1809,13 @@ RULES:
     final flowId = command['flowId']?.toString() ?? '';
 
     if (flowId.isEmpty) {
-      _sendFlowResponse(transactionId, flowId, 'failed', 'No flowId provided');
+      _sendFlowResponse(
+        transactionId,
+        flowId,
+        'failed',
+        'No flowId provided',
+        isFinal: true,
+      );
       return;
     }
 
@@ -1750,6 +1831,7 @@ RULES:
           flowId,
           'failed',
           'Another flow is already running',
+          isFinal: true,
         );
         return;
       }
@@ -1763,20 +1845,19 @@ RULES:
           flowId,
           'failed',
           'Flow not found: $flowId',
+          isFinal: true,
         );
         return;
       }
 
-      _sendFlowResponse(
-        transactionId,
-        flowId,
-        'started',
-        'Running flow: ${flow.name}',
-      );
-
+      String? runId;
       final result = await execution.executeFlow(
         flow,
         onProgress: (progress) {
+          runId ??= execution.currentRunId;
+          if (progress.status == 'completed' || progress.status == 'failed') {
+            return;
+          }
           _sendFlowResponse(
             transactionId,
             flowId,
@@ -1785,6 +1866,7 @@ RULES:
             step: progress.currentStep,
             total: progress.totalSteps,
             nodeLabel: progress.nodeLabel,
+            runId: runId,
           );
         },
       );
@@ -1797,6 +1879,7 @@ RULES:
             ? 'Flow completed (${result.stepsExecuted} steps, ${result.elapsed.inMilliseconds}ms)'
             : 'Flow failed: ${result.errorMessage}',
         step: result.stepsExecuted,
+        runId: runId,
         isFinal: true,
       );
     } catch (e) {
@@ -1880,9 +1963,11 @@ RULES:
 
     try {
       final storage = getIt<FlowStorageService>();
+      String? warning;
       final flow = await storage.createFlowFromActionHistory(
         flowName,
         actionHistory,
+        onWarning: (message) => warning = message,
       );
 
       if (flow != null) {
@@ -1890,13 +1975,16 @@ RULES:
         _sendPromptResponse(
           transactionId,
           'completed',
-          'Flow "${flow.name}" saved successfully!',
+          warning != null
+              ? 'Flow "${flow.name}" saved. $warning'
+              : 'Flow "${flow.name}" saved successfully!',
         );
       } else {
         _sendPromptResponse(
           transactionId,
           'failed',
-          'Failed to create flow from actions.',
+          warning ??
+              'Could not save the flow. Check for completed, supported actions.',
         );
       }
     } catch (e) {
@@ -1914,11 +2002,13 @@ RULES:
     int? step,
     int? total,
     String? nodeLabel,
+    String? runId,
     bool isFinal = false,
   }) {
     if (transactionId.isEmpty) return;
     _ws.broadcastEvent({
       'type': 'flow_trigger_response',
+      if (runId != null) 'runId': runId,
       'transactionId': transactionId,
       'flowId': flowId,
       'status': status,

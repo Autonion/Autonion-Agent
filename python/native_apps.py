@@ -47,7 +47,13 @@ def discover_windows_apps():
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), check=True,
     )
     apps = json.loads(result.stdout.lstrip('\ufeff'))
-    return [app for app in apps if isinstance(app, dict)]
+    apps = [app for app in apps if isinstance(app, dict)]
+    # Explorer is a shell component and often has no Start menu shortcut.
+    explorer = ntpath.join(os.environ.get('SystemRoot', ''), 'explorer.exe')
+    if ntpath.isabs(explorer) and os.path.isfile(explorer):
+        apps.append(dict(name='File Explorer', kind='win32', source='shell',
+                         path=explorer, executable=explorer))
+    return apps
 
 
 def normalized_name(name):
@@ -68,9 +74,26 @@ def native_identity(app):
     return None
 
 
+_ALIASES = {
+    'chrome': 'google chrome',
+    'mozilla firefox': 'firefox',
+    'ms paint': 'paint',
+    'mspaint': 'paint',
+    'calc': 'calculator',
+    'vlc': 'vlc media player',
+    'vs code': 'visual studio code',
+    'vscode': 'visual studio code',
+    'explorer': 'file explorer',
+}
+
+
 def resolve_app(name, apps):
     key = normalized_name(name)
-    matches = [app for app in apps if normalized_name(app.get('name', '')) == key and native_identity(app)]
+    candidates = [app for app in apps if native_identity(app)]
+    matches = [app for app in candidates if normalized_name(app.get('name', '')) == key]
+    if not matches and key in _ALIASES:
+        matches = [app for app in candidates
+                   if normalized_name(app.get('name', '')) == _ALIASES[key]]
     if not matches:
         raise RuntimeError(f'Installed native app "{name}" was not found. No website was opened.')
     identities = {native_identity(app): app for app in matches}
@@ -102,12 +125,54 @@ def process_aumid(pid):
         kernel.CloseHandle(handle)
 
 
-def window_matches(app, window, get_aumid=process_aumid):
+def hosted_app_pids(hwnd):
+    """Find the actual UWP content inside this specific ApplicationFrame."""
+    if os.name != 'nt' or not hwnd:
+        return set()
+    user = ctypes.WinDLL('user32', use_last_error=True)
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumChildWindows.argtypes = [wintypes.HWND, callback, wintypes.LPARAM]
+    user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    pids = set()
+
+    @callback
+    def inspect(child, _):
+        name = ctypes.create_unicode_buffer(128)
+        user.GetClassNameW(child, name, len(name))
+        if name.value == 'Windows.UI.Core.CoreWindow':
+            pid = wintypes.DWORD()
+            user.GetWindowThreadProcessId(child, ctypes.byref(pid))
+            if pid.value:
+                pids.add(pid.value)
+        return True
+
+    user.EnumChildWindows(hwnd, inspect, 0)
+    return pids
+
+
+def window_matches(app, window, get_aumid=process_aumid, child_pids=hosted_app_pids):
     identity = native_identity(app)
     if not identity or window.get('isSystemSurface') or window.get('isCloaked'):
         return False
+    # WinUI tooltips, menu flyouts and companion surfaces can share the
+    # editor's process and package identity. Only its document frame counts.
+    if ((window.get('processName') or '').casefold() == 'notepad.exe'
+            and (window.get('className') or '').casefold() != 'notepad'):
+        return False
     if identity.startswith('aumid:'):
-        return (get_aumid(window.get('processId')) or '').casefold() == app['aumid'].casefold()
+        expected = app['aumid'].casefold()
+        if (get_aumid(window.get('processId')) or '').casefold() == expected:
+            return True
+        if (window.get('className') != 'ApplicationFrameWindow'
+                or (window.get('processName') or '').casefold() != 'applicationframehost.exe'):
+            return False
+        identities = {(get_aumid(pid) or '').casefold()
+                      for pid in child_pids(window.get('hwnd'))}
+        return identities == {expected}
+    if (ntpath.basename(app['executable']).casefold() == 'explorer.exe'
+            and window.get('className') not in ('CabinetWClass', 'ExploreWClass')):
+        return False
     actual = window.get('processPath') or ''
     return bool(actual) and ntpath.normcase(ntpath.normpath(actual)) == identity[4:]
 
@@ -124,16 +189,31 @@ def open_verified_app(name, apps, windows, activate, describe, is_foreground,
                       clock=time.monotonic, sleep=time.sleep, timeout=10.0):
     app = resolve_app(name, apps)
 
+    found_window = False
+
     def focus_matching_window():
+        nonlocal found_window
         for window in windows():
-            if not matches(app, window):
+            if not matches(app, window) or not window.get('isVisible'):
                 continue
             hwnd = window.get('hwnd')
-            if not hwnd or not activate(hwnd):
+            if not hwnd:
                 continue
+            found_window = True
+            if not is_foreground(hwnd) or window.get('isMinimized'):
+                if not activate(hwnd):
+                    continue
+            # Raising a window only changes its stacking order. Wait for
+            # foreground activation to settle before accepting a match.
+            sleep(0.12)
             observed = describe(hwnd) or {}
             if (matches(app, observed) and observed.get('isVisible')
                     and not observed.get('isMinimized') and is_foreground(hwnd)):
+                # A launch splash or another window can steal focus while
+                # the app is loading. Require a second settled observation.
+                sleep(0.15)
+                if not is_foreground(hwnd):
+                    continue
                 return {'status': 'verified', 'appName': app['name'],
                         'identity': native_identity(app), 'window': observed}
         return None
@@ -141,11 +221,14 @@ def open_verified_app(name, apps, windows, activate, describe, is_foreground,
     existing = focus_matching_window()
     if existing:
         return existing
-    launch(app)
+    launched = not found_window
+    if launched:
+        launch(app)
     deadline = clock() + timeout
     while clock() < deadline:
         result = focus_matching_window()
         if result:
             return result
         sleep(min(0.2, max(0, deadline - clock())))
-    raise RuntimeError(f'Launched "{name}", but its native foreground window could not be verified.')
+    verb = 'Launched' if launched else 'Found'
+    raise RuntimeError(f'{verb} "{name}", but its native foreground window could not be verified.')

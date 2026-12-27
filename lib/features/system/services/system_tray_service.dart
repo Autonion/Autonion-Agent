@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:tray_manager/tray_manager.dart';
 import '../../../core/services/logging_service.dart';
 
@@ -7,6 +8,7 @@ class SystemTrayService with TrayListener {
   LoggingService? _loggingService;
   Function()? _onShowWindow;
   Function()? _onQuit;
+  bool _menuOpen = false;
 
   void setLoggingService(LoggingService service) => _loggingService = service;
   void setCallbacks({Function()? onShowWindow, Function()? onQuit}) {
@@ -51,8 +53,22 @@ class SystemTrayService with TrayListener {
   }
 
   @override
-  void onTrayIconRightMouseDown() {
-    trayManager.popUpContextMenu();
+  Future<void> onTrayIconRightMouseDown() async {
+    if (_menuOpen) return;
+    _menuOpen = true;
+    try {
+      // On Windows the popup owner must be foreground for outside clicks
+      // to dismiss it. This does not show a window hidden in the tray.
+      await trayManager.popUpContextMenu(
+        // tray_manager 0.5.2 exposes SetForegroundWindow only via this flag.
+        // ignore: deprecated_member_use
+        bringAppToFront: Platform.isWindows,
+      );
+    } on PlatformException catch (error) {
+      _loggingService?.warn('Tray', 'Could not open context menu: $error');
+    } finally {
+      _menuOpen = false;
+    }
   }
 
   @override
@@ -69,5 +85,6 @@ class SystemTrayService with TrayListener {
 
   Future<void> dispose() async {
     trayManager.removeListener(this);
+    await trayManager.destroy();
   }
 }
