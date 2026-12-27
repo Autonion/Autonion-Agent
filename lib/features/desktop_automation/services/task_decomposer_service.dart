@@ -28,7 +28,7 @@ class TaskDecomposerService {
   static const _conjunctionPatterns = [
     r'\s+and\s+then\s+',
     r'\s+and\s+after\s+that\s+',
-    r'\s+and\s+(?=(?:type|write|press|select|click|launch|open|start|draw|take|capture|scroll|calculate)\b)',
+    r'\s+and\s+(?=(?:type|write|press|select|click|launch|open|start|draw|take|capture|scroll|calculate|replace|change|append|switch|move)\b)',
     r'\s+after\s+that\s+',
     r'\s+then\s+',
     r'\s+next\s+',
@@ -46,7 +46,7 @@ class TaskDecomposerService {
     'go', 'navigate', 'switch',
     'click', 'tap', 'press', 'select', 'choose', 'pick',
     'type', 'write', 'enter', 'input',
-    'delete', 'remove', 'clear', 'rename',
+    'delete', 'remove', 'clear', 'rename', 'replace', 'append', 'convert',
     'play', 'pause', 'stop', 'resume', 'record',
     'close', 'exit', 'quit', 'maximize', 'minimize', 'restore', 'resize',
     'save', 'download', 'upload',
@@ -137,6 +137,18 @@ class TaskDecomposerService {
 
   List<String> _splitByConjunctions(String command) {
     final protected = _protectQuotedText(command);
+    // Split mixed explicit connectors in order, without splitting list items
+    // or commas inside the content the user is asking us to compose.
+    final explicit = protected.text
+        .split(RegExp(_conjunctionPatterns.take(8).join('|'), caseSensitive: false))
+        .map((s) => protected.restore(s.trim().replaceFirst(RegExp(r',$'), '')))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (explicit.length > 1 && explicit.every(_hasActionVerb) &&
+        explicit.skip(1).every((s) => !_relativePrefixes.contains(
+            s.toLowerCase().split(RegExp(r'\s+')).first))) {
+      return explicit;
+    }
     for (final pattern in _conjunctionPatterns) {
       final regex = RegExp(pattern, caseSensitive: false);
       final parts = protected.text

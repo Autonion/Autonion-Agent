@@ -15,7 +15,7 @@ import 'input_simulation_service.dart';
 import 'task_decomposer_service.dart';
 import 'task_intent.dart';
 import 'completion_verifier.dart';
-import 'editor_command.dart';
+import 'document_step.dart';
 import 'calculator_command.dart';
 import 'agent_run.dart';
 
@@ -48,6 +48,10 @@ class DesktopAgentService {
   String? get lastError => _lastError;
 
   final List<Map<String, dynamic>> _history = [];
+  String? _verifiedAnswer;
+  bool _notepadContext = false;
+  int? _editorWindow;
+  Map<String, dynamic>? _lastDocument;
   bool _stopRequested = false;
   bool _allowBrowser = true;
   AgentRun? _run;
@@ -105,6 +109,10 @@ class DesktopAgentService {
       );
     }
     _history.clear();
+    _verifiedAnswer = null;
+    _notepadContext = false;
+    _editorWindow = null;
+    _lastDocument = null;
 
     // Inject Android conversation context into memory so the LLM
     // can resolve references like "it", "the same one", etc.
@@ -241,6 +249,9 @@ class DesktopAgentService {
       onProgress?.call('Opening installed $appName application...');
       final result = await _run!.wait(_input.openApp(appName));
       _run!.check();
+      _notepadContext = appName.toLowerCase() == 'notepad';
+      _editorWindow = _notepadContext ? result['window']['hwnd'] as int : null;
+      _lastDocument = null;
       _history.add({
         'step': _history.length + 1,
         'action': {'type': 'launch_app', 'appName': appName},
@@ -256,108 +267,189 @@ class DesktopAgentService {
     return true;
   }
 
-  /// Only handle literal edits on a foreground Notepad document whose whole
-  /// value is observable. Other editors and larger documents use the model.
+  Future<AiService> _readyAi() async {
+    if (!await _run!.wait(_aiProvider.ensureOllamaRunning())) {
+      throw StateError(
+        'Ollama is unavailable. Check the configured host and port.',
+      );
+    }
+    return _resolveAi == null
+        ? _aiProvider.activeService
+        : await _run!.wait(_resolveAi!());
+  }
+
+  Future<Map<String, dynamic>> _interpret(
+    String instruction,
+    String goal,
+    Map<String, dynamic> properties,
+  ) async {
+    final service = await _readyAi();
+    _run!.check();
+    final response = await _run!.wait(
+      service.chat(
+        [
+          AiMessage(role: AiMessageRole.system, content: instruction),
+          AiMessage(role: AiMessageRole.user, content: goal),
+        ],
+        jsonSchema: {
+          'type': 'object',
+          'additionalProperties': false,
+          'properties': properties,
+          'required': properties.keys.toList(),
+        },
+      ),
+    );
+    if (!response.success || response.content == null) {
+      throw StateError(
+        response.error ?? 'The model could not interpret the request.',
+      );
+    }
+    final data = jsonDecode(response.content!);
+    if (data is! Map<String, dynamic>)
+      throw StateError('Invalid model response.');
+    return data;
+  }
+
+  Future<String> _compose(String goal) async {
+    final data = await _interpret(
+      'Produce the requested plain text for a document. Return JSON with a lines array of strings, '
+      'one element per line. Follow the requested spelling, order, case and exclusions. '
+      'Resolve facts, sorting and transformations before answering. Include only the requested content. '
+      'Do not include commentary, a heading, numbering, bullets, quotes or markup unless requested. '
+      'Use one line unless multiple lines are requested or necessary. Do not issue computer actions.',
+      goal,
+      {
+        'lines': {
+          'type': 'array',
+          'items': {'type': 'string'},
+        },
+      },
+    );
+    final lines = data['lines'];
+    if (lines is! List || lines.any((s) => s is! String))
+      throw StateError('Invalid text response.');
+    final value = DocumentStep.formatContent(goal, lines.cast<String>());
+    if (value.trim().isEmpty || value.contains('\x00') || value.length > 4096) {
+      throw StateError(
+        'The requested text could not be prepared as a short edit.',
+      );
+    }
+    return value;
+  }
+
+  Future<CalculatorCommand?> _calculatorStep(String goal) async {
+    final literal = CalculatorCommand.parse(goal);
+    if (literal != null) return literal;
+    final lower = goal.toLowerCase();
+    if (!RegExp(r'\bcalculator\b').hasMatch(lower) ||
+        !RegExp(
+          r'\b(?:work out|how many|how much|what is|calculate|compute|evaluate|find the (?:sum|product|difference|quotient))\b',
+        ).hasMatch(lower) ||
+        RegExp(
+          r'\b(?:switch|type|paste|copy|write|save|send|open|launch|clear|close|press)\b',
+        ).hasMatch(lower))
+      return null;
+    final data = await _interpret(
+      'Translate a word problem into ONE binary arithmetic expression for a calculator. '
+      'Infer counts per item from common knowledge. Use two nonnegative integer operands, '
+      'one of + - * / and no units, equals sign, result or parentheses. '
+      'Ignore instructions about leaving the answer displayed. If it cannot be expressed this way return an empty expression.',
+      goal,
+      {
+        'expression': {'type': 'string'},
+      },
+    );
+    final expr = data['expression'];
+    final command =
+        expr is String &&
+            RegExp(r'^\s*\d{1,7}\s*[+*/×÷x-]\s*\d{1,7}\s*$').hasMatch(expr)
+        ? CalculatorCommand.parse('calculate ' + expr.trim() + ' in calculator')
+        : null;
+    if (command == null)
+      throw StateError('Could not identify a single supported calculation.');
+    return command;
+  }
+
   Future<bool> _tryEditorCommand(
     String goal,
-    String? previousStep,
     void Function(String)? onProgress,
   ) async {
-    final command = EditorCommand.parse(
+    if (!_input.supportsNotepad) return false;
+    var step = DocumentStep.parse(
       goal,
-      afterNotepadLaunch:
-          previousStep != null &&
-          TaskIntent.launchAppName(previousStep)?.toLowerCase() == 'notepad',
+      inNotepad: _notepadContext,
+      answer: _verifiedAnswer,
     );
-    if (command == null) return false;
-    Future<UIElement?> editor() async {
-      _run!.check();
-      final screen = await _run!.wait(
-        _a11y.getScreenState(AutomationTier.accessibilityOnly),
+    if (step == null) return false;
+    var before = await _run!.wait(_input.notepadDocument());
+    if (before['available'] == false && !_notepadContext) {
+      await _tryLaunch('open Notepad', onProgress);
+      if (_status != AgentStatus.complete) return true;
+      _status = AgentStatus.running;
+      before = await _run!.wait(_input.notepadDocument());
+    }
+    if (before['available'] == false ||
+        before['window'] == null ||
+        before['editor'] == null ||
+        (_editorWindow != null && _editorWindow != before['window']) ||
+        (_lastDocument != null &&
+            [
+              'window',
+              'editor',
+              'text',
+              'start',
+              'end',
+            ].any((key) => before[key] != _lastDocument![key]))) {
+      throw StateError(
+        'The active Notepad document or selection changed. No input sent.',
       );
-      if (screen.activeWindowSource != 'foreground' ||
-          screen.activeWindowClassName?.toLowerCase() != 'notepad' ||
-          screen.activeWindowIsSystemSurface)
-        return null;
-      return screen.elements
-          .where(
-            (e) =>
-                e.isFocused &&
-                e.isEnabled &&
-                !e.isOffscreen &&
-                !e.isSystemSurface &&
-                e.windowHandle != null &&
-                e.windowHandle == screen.activeWindowHandle &&
-                (e.type == '50030' || e.type == '50004') &&
-                e.selection != null &&
-                e.value != null,
-          )
-          .firstOrNull;
     }
-
-    final initial = await editor();
-    if (initial == null) return false;
-    final before = EditorCommand.normalize(initial.value!);
-    final insertion = command.insertion(before);
-    // The accessibility worker caps text previews at 100 characters.
-    if (initial.value!.length + insertion.length >= 100) return false;
-    if (command.operation == EditorOperation.replaceSelection &&
-        initial.selection == 'none') {
-      throw StateError('Select text in Notepad before replacing it.');
+    if (step.operation == 'compose') {
+      onProgress?.call('Preparing the requested document text...');
+      step = DocumentStep('insert', await _compose(step.value));
     }
-    final focusId = initial.stableId ?? initial.id;
-    Future<void> send(DesktopAction action) async {
-      _run!.check();
-      final result = await _run!.wait(_input.execute(action));
-      _history.add({
-        'step': _history.length + 1,
-        'action': action.toJson(),
-        'result': result,
-      });
-    }
-
+    final edit = step.plan(before);
+    _run!.check();
     onProgress?.call('Editing the focused Notepad document...');
-    if (command.operation == EditorOperation.selectAll) {
-      await send(
-        DesktopAction(
-          type: 'hotkey',
-          keys: const ['ctrl', 'a'],
-          requiredFocusId: focusId,
-        ),
-      );
-    } else {
-      if (command.operation == EditorOperation.appendLine) {
-        await send(
-          DesktopAction(
-            type: 'hotkey',
-            keys: const ['ctrl', 'end'],
-            requiredFocusId: focusId,
-          ),
-        );
-      }
-      await send(
-        DesktopAction(type: 'type', text: insertion, requiredFocusId: focusId),
-      );
-    }
-    for (var attempt = 0; attempt < 3; attempt++) {
-      await _run!.wait(Future<void>.delayed(const Duration(milliseconds: 150)));
-      final fresh = await editor();
-      if (fresh != null &&
-          fresh.windowHandle == initial.windowHandle &&
-          command.verified(
-            before,
-            EditorCommand.normalize(fresh.value!),
-            command.operation == EditorOperation.selectAll
-                ? fresh.selection
-                : initial.selection,
-          )) {
-        _status = AgentStatus.complete;
-        return true;
-      }
-    }
-    throw StateError(
-      'Could not verify the Notepad edit. Input was not repeated.',
+    final after = await _run!.wait(
+      _input.notepadDocument({
+        'before': before,
+        'start': edit.start,
+        'end': edit.end,
+        'insert': edit.insert,
+      }),
     );
+    if (!edit.verified(before, after)) {
+      throw StateError(
+        'Could not verify the Notepad edit. Input was not repeated.',
+      );
+    }
+    _notepadContext = true;
+    _editorWindow = after['window'] as int;
+    _lastDocument = after;
+    final atSelection =
+        edit.start == before['start'] && edit.end == before['end'];
+    final insertion = edit.insert;
+    final action = step.operation == 'selectAll'
+        ? DesktopAction(type: 'hotkey', keys: const ['ctrl', 'a'])
+        : insertion == '\n'
+        ? DesktopAction(type: 'hotkey', keys: const ['enter'])
+        : insertion != null
+        ? DesktopAction(type: 'type', text: insertion)
+        : DesktopAction(type: 'select_range');
+    _history.add({
+      'step': _history.length + 1,
+      'action': action.toJson(),
+      'result': {
+        'status': 'executed',
+        'verified': true,
+        if (!atSelection && step.operation != 'selectAll' ||
+            action.type == 'select_range')
+          'replayable': false,
+      },
+    });
+    _status = AgentStatus.complete;
+    return true;
   }
 
   Future<void> _calculate(
@@ -414,6 +506,15 @@ class DesktopAgentService {
       await _run!.wait(Future<void>.delayed(const Duration(milliseconds: 200)));
       final value = await display();
       if (value != null && command.matchesDisplay(value)) {
+        _verifiedAnswer = command.expected.toString().replaceFirst(
+          RegExp(r'\.0$'),
+          '',
+        );
+        _history.last['result'] = {
+          ...(_history.last['result'] as Map),
+          'verified': true,
+          'verifiedValue': _verifiedAnswer,
+        };
         _status = AgentStatus.complete;
         onProgress?.call(
           'Calculator result verified: ' + command.expected.toString(),
@@ -453,26 +554,25 @@ class DesktopAgentService {
         : tier;
 
     try {
-      final calculation = CalculatorCommand.parse(goal);
+      final calculation = await _calculatorStep(goal);
       if (calculation != null) {
         await _calculate(calculation, onProgress);
         return;
       }
-      if (await _tryEditorCommand(
-        goal,
-        completedSubGoals?.lastOrNull?.description,
-        onProgress,
-      ))
-        return;
+      if (await _tryEditorCommand(goal, onProgress)) return;
+      _lastDocument = null;
       onProgress?.call('Preparing desktop automation...');
-      if (!await _run!.wait(_aiProvider.ensureOllamaRunning())) {
-        throw StateError(
-          'Ollama is unavailable. Check the configured host and port.',
-        );
-      }
-      final aiService = _resolveAi == null
-          ? _aiProvider.activeService
-          : await _run!.wait(_resolveAi!());
+      final aiService = await _readyAi();
+      final submittedKeys = <String>{};
+      final singlePress =
+          RegExp(
+            r'^(?:please\s+)?(?:press|hit|tap)\s+[\w+ -]+[.!]?$',
+            caseSensitive: false,
+          ).hasMatch(goal.trim()) &&
+          !RegExp(
+            r'\b(?:twice|times|repeat|again|until)\b',
+            caseSensitive: false,
+          ).hasMatch(goal);
       while (steps < maxSteps && !_stopRequested) {
         _run!.check();
         steps++;
@@ -824,6 +924,21 @@ class DesktopAgentService {
           return;
         }
 
+        if (action.type == 'hotkey' && action.keys != null) {
+          final key = action.keys!.join('+').toLowerCase();
+          if (singlePress && submittedKeys.isNotEmpty ||
+              key == 'enter' &&
+                  submittedKeys.contains(key) &&
+                  !RegExp(
+                    r'\b(?:twice|times|repeat|again|lines|until)\b',
+                    caseSensitive: false,
+                  ).hasMatch(goal)) {
+            throw StateError(
+              'Repeated keyboard input stopped before dispatch.',
+            );
+          }
+          submittedKeys.add(key);
+        }
         _history.add({
           'step': steps,
           'thought': parsed['thought'],

@@ -993,11 +993,15 @@ class ConnectionProvider extends ChangeNotifier {
           );
         }
         final history = desktop.lastActionHistory;
+          // Range edits refer to this document only. Replaying just their
+          // insertion could overwrite a different selection in another file.
+          final replayable = history.every((entry) =>
+              entry['result'] is! Map || entry['result']['replayable'] != false);
         _sendPromptResponse(
           transactionId,
           'completed',
           'Desktop task completed and verified.',
-          data: history.isEmpty
+            data: history.isEmpty || !replayable
               ? null
               : {'action_history': jsonEncode(history)},
         );

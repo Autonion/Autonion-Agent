@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import '../../../core/services/logging_service.dart';
 import '../models/desktop_action.dart';
 import 'python_bridge_service.dart';
@@ -11,6 +13,18 @@ class InputSimulationService {
     required PythonBridgeService bridge,
   }) : _log = log,
        _bridge = bridge;
+
+  bool get supportsNotepad => Platform.isWindows;
+
+  Future<Map<String, dynamic>> notepadDocument([
+    Map<String, dynamic>? edit,
+  ]) async {
+    final reply = await _bridge.sendCommand('notepad_document', edit ?? {});
+    if (reply is! Map<String, dynamic>) {
+      throw PythonBridgeException('The editor returned no document state.');
+    }
+    return reply;
+  }
 
   Future<Map<String, dynamic>> openApp(String name) async {
     final result = await _bridge.sendCommand('open_app', {'appName': name});

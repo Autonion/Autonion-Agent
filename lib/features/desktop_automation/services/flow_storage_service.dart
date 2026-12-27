@@ -55,15 +55,20 @@ class FlowStorageService {
     return p.join(_flowsDir.path, '$id.json');
   }
 
-  // A trigger refresh can briefly hold a Windows read handle when the
-  // next flow is replaced or removed. Retry only sharing violations.
-  Future<T> _retrySharingViolation<T>(Future<T> Function() operation) async {
+  // A trigger refresh can hold a Windows read handle across an atomic
+  // replacement. Rename/delete can then report access denied (5) as well
+  // as sharing violation (32). Keep the retry bounded for permanent errors.
+  Future<T> _retrySharingViolation<T>(
+    Future<T> Function() operation, {
+    bool replacingOrRemoving = false,
+  }) async {
     for (var attempt = 0; ; attempt++) {
       try {
         return await operation();
       } on FileSystemException catch (error) {
+        final code = error.osError?.errorCode;
         if (!Platform.isWindows ||
-            error.osError?.errorCode != 32 ||
+            (code != 32 && !(replacingOrRemoving && code == 5)) ||
             attempt >= 5) {
           rethrow;
         }
@@ -83,7 +88,10 @@ class FlowStorageService {
     final temp = File('${file.path}.${const Uuid().v4()}.tmp');
     try {
       await temp.writeAsString(json, flush: true);
-      await _retrySharingViolation(() => temp.rename(file.path));
+      await _retrySharingViolation(
+        () => temp.rename(file.path),
+        replacingOrRemoving: true,
+      );
       _changes.add(flow.id);
     } finally {
       if (await temp.exists()) await temp.delete();
@@ -149,7 +157,7 @@ class FlowStorageService {
     final file = File(_flowPath(id));
     if (await file.exists()) {
       final flow = await loadFlow(id);
-      await _retrySharingViolation(() => file.delete());
+      await _retrySharingViolation(() => file.delete(), replacingOrRemoving: true);
       _changes.add(id);
       if (flow != null) await _deleteOwnedTemplates(id, flow);
       _log.info('FlowStorage', 'Deleted flow: $id');

@@ -162,6 +162,10 @@ class DesktopAgent:
                     self.send_response(cmd_id, success=True, data=self._observe_flow_target())
                 elif action == "get_screen_state":
                     self.handle_get_screen_state(command)
+                elif action == "notepad_document":
+                    from notepad_editor import notepad_request
+                    self.send_response(cmd_id, success=True, data=notepad_request(
+                        self, auto, command.get("payload") or {}))
                 elif action == "execute_action":
                     self.handle_execute_action(command)
                 elif action == "list_apps":
@@ -282,7 +286,8 @@ class DesktopAgent:
         result = open_verified_app(
             name, apps,
             windows=lambda: self._snapshot_top_level_windows(include_minimized=True),
-            activate=lambda hwnd: self._activate_window(hwnd, restore_if_minimized=True),
+            activate=lambda hwnd: self._activate_window(
+                hwnd, restore_if_minimized=True, persist_topmost=False),
             describe=self._describe_window, is_foreground=self._is_foreground_window,
         )
         window = result["window"]
@@ -945,10 +950,8 @@ class DesktopAgent:
 
         self._allow_foreground_activation()
         user32.BringWindowToTop(hwnd)
-        # Alt transfers focus from the document to Chrome's menu bar. Do not
-        # disturb an already foreground window between flow actions.
-        if not self._is_foreground_window(hwnd):
-            self._pulse_alt_key()
+        # Alt can activate the destination's menu key tips even when UIA
+        # reports a focused document. Use the attached-thread fallback below.
         user32.SetForegroundWindow(hwnd)
         activated = self._is_foreground_window(hwnd)
 
@@ -974,7 +977,6 @@ class DesktopAgent:
                 user32.BringWindowToTop(hwnd)
                 user32.SetActiveWindow(hwnd)
                 user32.SetFocus(hwnd)
-                self._pulse_alt_key()
                 user32.SetForegroundWindow(hwnd)
                 activated = self._is_foreground_window(hwnd)
             finally:
@@ -984,6 +986,13 @@ class DesktopAgent:
                     except Exception:
                         pass
 
+        if not self._is_foreground_window(hwnd):
+            # Windows sometimes defers the foreground request. If the
+            # standard activation paths failed, suppress Alt's menu gesture
+            # with Ctrl before retrying. Never release a user's held keys.
+            if not any(user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12)):
+                pyautogui.hotkey("alt", "ctrl")
+                user32.SetForegroundWindow(hwnd)
         frontmost = self._raise_window_to_front(hwnd, allow_persist_topmost=persist_topmost)
         foreground = self._is_foreground_window(hwnd)
         kept_topmost = self.automation_topmost_window_handle == hwnd
@@ -997,17 +1006,6 @@ class DesktopAgent:
     def _allow_foreground_activation(self):
         try:
             ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
-        except Exception:
-            pass
-
-    def _pulse_alt_key(self):
-        if sys.platform != "win32":
-            return
-        try:
-            user32 = ctypes.windll.user32
-            user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU / Alt down
-            time.sleep(0.01)
-            user32.keybd_event(0x12, 0, 0x0002, 0)  # KEYEVENTF_KEYUP
         except Exception:
             pass
 

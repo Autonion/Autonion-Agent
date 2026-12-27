@@ -123,6 +123,7 @@ JSON RESPONSE FORMAT (you MUST respond with ONLY this exact JSON):
             'status',
             'error',
             'verified',
+              'verifiedValue',
             'screenChangedAfterAction',
           ])
             if (result[key] != null) key: result[key],

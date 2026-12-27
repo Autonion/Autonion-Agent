@@ -155,6 +155,11 @@ def window_matches(app, window, get_aumid=process_aumid, child_pids=hosted_app_p
     identity = native_identity(app)
     if not identity or window.get('isSystemSurface') or window.get('isCloaked'):
         return False
+    # WinUI tooltips, menu flyouts and companion surfaces can share the
+    # editor's process and package identity. Only its document frame counts.
+    if ((window.get('processName') or '').casefold() == 'notepad.exe'
+            and (window.get('className') or '').casefold() != 'notepad'):
+        return False
     if identity.startswith('aumid:'):
         expected = app['aumid'].casefold()
         if (get_aumid(window.get('processId')) or '').casefold() == expected:
@@ -184,13 +189,23 @@ def open_verified_app(name, apps, windows, activate, describe, is_foreground,
                       clock=time.monotonic, sleep=time.sleep, timeout=10.0):
     app = resolve_app(name, apps)
 
+    found_window = False
+
     def focus_matching_window():
+        nonlocal found_window
         for window in windows():
-            if not matches(app, window):
+            if not matches(app, window) or not window.get('isVisible'):
                 continue
             hwnd = window.get('hwnd')
-            if not hwnd or not activate(hwnd):
+            if not hwnd:
                 continue
+            found_window = True
+            if not is_foreground(hwnd) or window.get('isMinimized'):
+                if not activate(hwnd):
+                    continue
+            # Raising a window only changes its stacking order. Wait for
+            # foreground activation to settle before accepting a match.
+            sleep(0.12)
             observed = describe(hwnd) or {}
             if (matches(app, observed) and observed.get('isVisible')
                     and not observed.get('isMinimized') and is_foreground(hwnd)):
@@ -201,6 +216,11 @@ def open_verified_app(name, apps, windows, activate, describe, is_foreground,
     existing = focus_matching_window()
     if existing:
         return existing
+    if found_window:
+        existing = focus_matching_window()
+        if existing:
+            return existing
+        raise RuntimeError(f'Found "{name}", but its native foreground window could not be verified.')
     launch(app)
     deadline = clock() + timeout
     while clock() < deadline:

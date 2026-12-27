@@ -55,6 +55,8 @@ class TestAiProvider extends AiProviderNotifier {
 }
 
 class TestInput extends InputSimulationService {
+  @override
+  bool get supportsNotepad => false;
   final List<String> opened = [];
   int dispatched = 0;
   bool failLaunch = false;
@@ -116,9 +118,124 @@ class TestObservation extends AccessibilityTreeService {
   }
 }
 
+class RecordingDocument extends TestInput {
+  RecordingDocument(super.bridge);
+  @override
+  bool get supportsNotepad => true;
+  bool ignoreEdit = false;
+  final insertions = <String>[];
+  final state = <String, dynamic>{
+    'window': 10,
+    'editor': 20,
+    'text': '',
+    'start': 0,
+    'end': 0,
+  };
+  @override
+  Future<Map<String, dynamic>> notepadDocument([
+    Map<String, dynamic>? edit,
+  ]) async {
+    if (edit != null) {
+      final text = edit['insert'] as String;
+      insertions.add(text);
+      if (!ignoreEdit) {
+        state.addAll({'text': text, 'start': text.length, 'end': text.length});
+      }
+    }
+    return Map.of(state);
+  }
+}
+
+class CalculatorObservation extends TestObservation {
+  CalculatorObservation(super.bridge);
+  @override
+  Future<ScreenState> getScreenState(
+    AutomationTier tier, {
+    bool preferLastLaunchedApp = false,
+    String? preferredAppName,
+    String? preferredAppPath,
+  }) async => ScreenState.fromJson({
+    'activeWindowSource': 'foreground',
+    'activeWindowHandle': 10,
+    'elements': [
+      {
+        'id': 'result',
+        'name': observations++ == 0 ? 'Display is 0' : 'Display is 28',
+        'automationId': 'CalculatorResults',
+        'type': 'text',
+        'boundingBox': <String, dynamic>{},
+      },
+    ],
+  });
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test('only a verified value carries over, and only in its own task', () async {
+    final bridge = PythonBridgeService(log: LoggingService());
+    final input = RecordingDocument(bridge);
+    final ai = ScriptedAi([
+      '{"action":{"type":"done"}}',
+      '{"achieved":false,"evidence":"no new calculation"}',
+    ]);
+    final agent = DesktopAgentService(
+      log: LoggingService(),
+      aiProvider: TestAiProvider(ai),
+      a11y: CalculatorObservation(bridge),
+      input: input,
+    );
+    await agent.runTask(
+      'calculate 7 times 4 in calculator then switch to Notepad then write the result',
+    );
+    expect(agent.status, AgentStatus.complete, reason: agent.lastError);
+    expect(input.insertions, ['28']);
+    expect(ai.calls, 0);
+    expect(
+      DesktopPromptFormatter.recentActions(
+        agent.actionHistory,
+      ).any((e) => e['verifiedValue'] == '28'),
+      isTrue,
+    );
+    await agent.runTask('write the result in Notepad');
+    expect(input.insertions, ['28']);
+    expect(agent.status, AgentStatus.error);
+  });
+  test('unobserved text cannot be marked done or typed again', () async {
+    final bridge = PythonBridgeService(log: LoggingService());
+    final input = RecordingDocument(bridge)..ignoreEdit = true;
+    final agent = DesktopAgentService(
+      log: LoggingService(),
+      aiProvider: TestAiProvider(ScriptedAi([])),
+      a11y: TestObservation(bridge),
+      input: input,
+    );
+    await agent.runTask('type sapphire in notepad then select all');
+    expect(agent.status, AgentStatus.error);
+    expect(input.insertions, ['sapphire']);
+    expect(agent.lastError, contains('verify the Notepad edit'));
+  });
+  test(
+    'a model cannot inject actions through a calculator expression',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final input = TestInput(bridge);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(
+          ScriptedAi(['{"expression":"2+3; press enter"}']),
+        ),
+        a11y: TestObservation(bridge),
+        input: input,
+      );
+      await agent.runTask(
+        'in calculator work out the cost of three boxes at two each',
+      );
+      expect(input.opened, isEmpty);
+      expect(input.dispatched, 0);
+      expect(agent.status, AgentStatus.error);
+    },
+  );
   test('calculator keys retain operand order and require display evidence', () {
     final product = CalculatorCommand.parse(
       'calculate 9 times 6 in calculator',
@@ -470,7 +587,7 @@ void main() {
       expect(ai.calls, 2);
     },
   );
-  test('repeated unchanged actions fail instead of auto-completing', () async {
+  test('an unrequested second Enter is stopped before dispatch', () async {
     final bridge = PythonBridgeService(log: LoggingService());
     final action = jsonEncode({
       'action': {
@@ -479,15 +596,17 @@ void main() {
       },
     });
     final ai = ScriptedAi([action, action, action]);
+    final input = TestInput(bridge);
     final agent = DesktopAgentService(
       log: LoggingService(),
       aiProvider: TestAiProvider(ai),
       a11y: TestObservation(bridge),
-      input: TestInput(bridge),
+      input: input,
     );
     await agent.runTask('confirm this dialog');
     expect(agent.status, AgentStatus.error);
-    expect(agent.lastError, contains('progress'));
+    expect(input.dispatched, 1);
+    expect(agent.lastError, contains('Repeated keyboard input'));
   });
   test(
     'browser actions are validated and only ineffective repetition is stopped',

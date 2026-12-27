@@ -11,6 +11,13 @@ class NativeAppTests(unittest.TestCase):
         self.app = {'name': 'ChatGPT', 'kind': 'packaged', 'aumid': 'OpenAI.ChatGPT_abc!App'}
         self.window = {'hwnd': 7, 'title': 'ChatGPT', 'processId': 10, 'isVisible': True, 'isMinimized': False}
 
+    def test_notepad_popup_is_not_the_editor_even_with_matching_identity(self):
+        app = dict(self.app, name='Notepad', aumid='Microsoft.WindowsNotepad_xyz!App')
+        window = dict(self.window, processName='Notepad.exe', className='Popup')
+        lookup = lambda pid: app['aumid']
+        self.assertFalse(window_matches(app, window, lookup))
+        self.assertTrue(window_matches(app, dict(window, className='Notepad'), lookup))
+
     def test_packaged_identity_is_resolved_and_web_shortcuts_are_excluded(self):
         web = {'name': 'ChatGPT', 'kind': 'win32', 'path': r'C:\links\ChatGPT.lnk',
                'executable': r'C:\Chrome\chrome.exe', 'arguments': '--app=https://chatgpt.com'}
@@ -76,6 +83,11 @@ class NativeAppTests(unittest.TestCase):
 
     def test_existing_window_is_focused_without_duplicate_launch(self):
         self.assertEqual(self.launch(lambda: [self.window])['status'], 'verified')
+        self.launcher.assert_not_called()
+
+    def test_failed_foreground_does_not_open_a_second_copy(self):
+        with self.assertRaisesRegex(RuntimeError, 'could not be verified'):
+            self.launch(lambda: [self.window], foreground=False)
         self.launcher.assert_not_called()
 
     def test_launch_without_visible_foreground_window_fails(self):
