@@ -1,10 +1,11 @@
-import 'dart:ui';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 import '../../../core/services/logging_service.dart';
 
 /// Manages the desktop window: prevent close, hide/show, size, position.
 class WindowManagerService with WindowListener {
+  static const _installer = MethodChannel('autonion/installer');
   static const String _prefKey = 'minimize_to_tray_enabled';
   static const _normalSize = Size(1100, 750);
   static const _normalMinSize = Size(800, 550);
@@ -21,6 +22,24 @@ class WindowManagerService with WindowListener {
 
   void setLoggingService(LoggingService service) => _loggingService = service;
   void _log(String message) => _loggingService?.info('Window', message);
+
+  /// Called by the Windows runner only after Restart Manager confirms an update.
+  void listenForInstallerShutdown(
+    Future<void> Function() stopServices, {
+    required VoidCallback exitAgent,
+  }) {
+    _installer.setMethodCallHandler((call) async {
+      if (call.method != 'quitForUpdate') throw MissingPluginException();
+      try {
+        await stopServices().timeout(const Duration(seconds: 5));
+      } catch (error) {
+        _loggingService?.warn('Window', 'Update cleanup failed: $error');
+      } finally {
+        // A normal window close goes through the minimize-to-tray handler.
+        exitAgent();
+      }
+    });
+  }
 
   /// Initialise the window manager and intercept the close button.
   Future<void> init({bool isStartup = false}) async {
@@ -124,6 +143,7 @@ class WindowManagerService with WindowListener {
   }
 
   Future<void> dispose() async {
+    _installer.setMethodCallHandler(null);
     windowManager.removeListener(this);
   }
 }

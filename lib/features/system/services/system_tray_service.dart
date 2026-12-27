@@ -85,5 +85,6 @@ class SystemTrayService with TrayListener {
 
   Future<void> dispose() async {
     trayManager.removeListener(this);
+    await trayManager.destroy();
   }
 }

@@ -19,6 +19,15 @@ SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64
 SetupIconFile=assets\icons\tray_icon.ico
 UninstallDisplayIcon={app}\autonion_cross_device.exe
+; Older Agents hide on close. Let Restart Manager finish an unresponsive
+; shutdown after its timeout, scoped to the installed Agent executable.
+CloseApplications=force
+CloseApplicationsFilter=autonion_cross_device.exe
+; The existing post-install checkbox controls launching the updated Agent.
+RestartApplications=no
+
+[Messages]
+ApplicationsFound=Save your work and finish any running automations before continuing. Setup can close the applications below to update Autonion. If an application does not exit, Windows may force it to close.
 
 [Dirs]
 Name: "{commonappdata}\Autonion Agent\Unlock"; Permissions: users-modify

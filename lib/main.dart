@@ -79,6 +79,16 @@ void main(List<String> args) async {
     );
     await trayService.init();
 
+    if (Platform.isWindows) {
+      windowService.listenForInstallerShutdown(() async {
+        try {
+          await getIt<ConnectionProvider>().stopServices();
+        } finally {
+          await trayService.dispose();
+        }
+      }, exitAgent: () => exit(0));
+    }
+
     // Launch-at-startup
     final startupService = getIt<StartupService>();
     startupService.setLoggingService(log);

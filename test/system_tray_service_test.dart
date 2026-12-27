@@ -72,6 +72,16 @@ void main() {
     expect(attempts, 2);
   });
 
+  test('shutdown removes the tray icon', () async {
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return true;
+    });
+    await service.dispose();
+    expect(calls.single.method, 'destroy');
+  });
+
   test('left-click, Show Autonion and Quit keep their actions', () {
     final actions = <String>[];
     service.setCallbacks(
