@@ -68,6 +68,23 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_ENTERMENULOOP:
+      popup_menu_active_ = wparam != 0;
+      break;
+    case WM_ACTIVATE:
+      // Windows can leave a tray menu up when its hidden owner loses focus.
+      if (popup_menu_active_ && LOWORD(wparam) == WA_INACTIVE) {
+        ::EndMenu();
+      }
+      break;
+    case WM_EXITMENULOOP:
+      popup_menu_active_ = false;
+      if (wparam) {
+        // TrackPopupMenu needs a queued message on dismissal so the next
+        // notification-area menu doesn't immediately close.
+        ::PostMessage(hwnd, WM_NULL, 0, 0);
+      }
+      break;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

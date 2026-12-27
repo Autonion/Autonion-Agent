@@ -33,6 +33,9 @@ class FlutterWindow : public Win32Window {
   // starts hidden in the system tray.
   bool start_hidden_ = false;
 
+  // True only while this window owns a native shortcut menu.
+  bool popup_menu_active_ = false;
+
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 };
