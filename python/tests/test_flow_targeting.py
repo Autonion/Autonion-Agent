@@ -20,10 +20,28 @@ class FlowTargetTests(unittest.TestCase):
         tree = ast.parse((Path(__file__).parents[1] / 'desktop_agent.py').read_text(encoding='utf8'))
         names = {'handle_template_match', 'handle_execute_action', '_require_input_focus', '_safe_attr',
                  '_type_notepad_text', '_prepare_mouse_action_window',
-                 '_get_accessibility_tree', '_observe_flow_target'}
+                 '_get_accessibility_tree', '_observe_flow_target', '_capture_screenshot'}
         cls.methods = compile(ast.Module([n for n in ast.walk(tree)
                               if isinstance(n, ast.FunctionDef) and n.name in names], []),
                               'desktop_agent.py', 'exec')
+
+    def test_screenshots_require_an_explicit_image_tier(self):
+        self.agent._capture_with_mss = Mock(return_value='frame')
+        self.agent._capture_with_pyautogui = Mock()
+        self.agent._capture_with_imagegrab = Mock()
+        self.agent._capture_with_printwindow = Mock()
+        self.agent._encode_screenshot = Mock(return_value={'base64': 'image'})
+        for tier in ('accessibilityOnly', None, '', 'unknown'):
+            with self.subTest(tier=tier):
+                self.agent.last_screenshot_info = {'hash': 'old'}
+                self.agent.pending_capture_bounds = (0, 0, 100, 100)
+                self.assertEqual(self.agent._capture_screenshot(tier), {})
+                self.assertEqual(self.agent.last_screenshot_info, {})
+                self.assertIsNone(self.agent.pending_capture_bounds)
+        self.agent._capture_with_mss.assert_not_called()
+        for tier in ('treeWithThumbnail', 'treeWithFullScreenshot'):
+            self.assertEqual(self.agent._capture_screenshot(tier), {'base64': 'image'})
+            self.agent._encode_screenshot.assert_called_with('frame', tier=tier, source='mss')
 
     def setUp(self):
         self.monitor = {"left": -160, "top": -40, "width": 400, "height": 200}

@@ -78,6 +78,25 @@ class ScreenState {
     );
   }
 
+  /// Exclude image bytes and capture metadata from prompts and history.
+  ScreenState withoutScreenshot() => ScreenState(
+    elements: elements,
+    elementTreeHash: elementTreeHash,
+    activeWindowTitle: activeWindowTitle,
+    activeWindowClassName: activeWindowClassName,
+    activeWindowProcessId: activeWindowProcessId,
+    activeWindowHandle: activeWindowHandle,
+    activeWindowSource: activeWindowSource,
+    activeWindowIsSystemSurface: activeWindowIsSystemSurface,
+    observationComplete: observationComplete,
+    mouseX: mouseX,
+    mouseY: mouseY,
+    screenLeft: screenLeft,
+    screenTop: screenTop,
+    screenWidth: screenWidth,
+    screenHeight: screenHeight,
+  );
+
   String get compactSignature {
     final tree = elementTreeHash ?? elements.length.toString();
     final shot = screenshotHash ?? 'no-shot';

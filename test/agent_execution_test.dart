@@ -118,6 +118,33 @@ class TestObservation extends AccessibilityTreeService {
   }
 }
 
+/// Simulates an older worker returning pixels regardless of the request.
+class ImageObservation extends TestObservation {
+  ImageObservation(super.bridge, {this.imageOnly = false});
+  final bool imageOnly;
+  final tiers = <AutomationTier>[];
+
+  @override
+  Future<ScreenState> getScreenState(
+    AutomationTier tier, {
+    bool preferLastLaunchedApp = false,
+    String? preferredAppName,
+    String? preferredAppPath,
+  }) async {
+    tiers.add(tier);
+    final state = await super.getScreenState(tier);
+    return ScreenState(
+      elements: imageOnly ? [] : state.elements,
+      screenWidth: state.screenWidth,
+      screenHeight: state.screenHeight,
+      activeWindowTitle: 'Example canvas',
+      screenshotBase64: 'pixel-payload',
+      screenshotHash: 'pixel-hash',
+      screenshotSource: 'pixel-source',
+    );
+  }
+}
+
 class RecordingDocument extends TestInput {
   RecordingDocument(super.bridge);
   @override
@@ -196,6 +223,57 @@ void main() {
     },
   );
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  for (final tier in AutomationTier.values) {
+    test('visual planning and verification respect ${tier.name}', () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final observation = ImageObservation(bridge);
+      final ai = ScriptedAi([
+        '{"action":{"type":"done"}}',
+        '{"achieved":false,"evidence":"The canvas size is unknown"}',
+      ]);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: observation,
+        input: TestInput(bridge),
+      );
+      await agent.runTask('open Paint then resize the canvas', tier: tier);
+      expect(observation.tiers, [tier, tier]);
+      expect(ai.requests, hasLength(2));
+      for (final messages in ai.requests) {
+        final prompt = messages.last;
+        expect(prompt.content, contains('Example canvas'));
+        if (tier == AutomationTier.accessibilityOnly) {
+          for (final message in messages) {
+            expect(message.base64Image, isNull);
+            expect(message.toOpenAiJson()['content'], isA<String>());
+            expect(message.toOllamaJson().containsKey('images'), isFalse);
+            expect(message.content, isNot(contains('pixel-')));
+          }
+        } else {
+          expect(prompt.base64Image, 'pixel-payload');
+        }
+      }
+    });
+  }
+  test(
+    'an unsolicited image cannot verify an empty text observation',
+    () async {
+      final bridge = PythonBridgeService(log: LoggingService());
+      final ai = ScriptedAi(['{"action":{"type":"done"}}']);
+      final agent = DesktopAgentService(
+        log: LoggingService(),
+        aiProvider: TestAiProvider(ai),
+        a11y: ImageObservation(bridge, imageOnly: true),
+        input: TestInput(bridge),
+      );
+      await agent.runTask('check the slider position');
+      expect(agent.status, AgentStatus.error);
+      expect(agent.lastError, contains('could not be verified'));
+      expect(ai.calls, 1);
+      expect(ai.requests.single.last.base64Image, isNull);
+    },
+  );
   test('only a verified value carries over, and only in its own task', () async {
     final bridge = PythonBridgeService(log: LoggingService());
     final input = RecordingDocument(bridge);

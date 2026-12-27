@@ -86,7 +86,8 @@ class FlowBrowserService {
         .toList();
     if (sessions.isEmpty) {
       throw StateError(
-        'No Flow Builder browser connected. Reload the updated Autonion extension in each browser.',
+        'No Flow Builder browser registered. Load Autonion Extension 1.0.2 '
+        'or a compatible build, reload it in each browser and check the Agent connection.',
       );
     }
     final tabs = <Map<String, dynamic>>[];

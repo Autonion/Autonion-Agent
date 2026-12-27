@@ -4,9 +4,11 @@ The browser route reads the selected source DOM directly and fills explicitly se
 
 ## Start the updated components
 
+> **Compatibility** — Use the Windows Agent 2.1.0 and Chromium extension 1.0.2 development builds together. The [v1.0.1 tag](https://github.com/Autonion/Autonion-Extension/releases/tag/v1.0.1) contains a 1.0.0 manifest and lacks the Flow Builder command. The DOM picker requires a compatible extension even when the popup shows a connection.
+
 1. Run the rebuilt Autonion Agent and start its connection services.
-2. In each Chromium browser you want to automate, load or reload the unpacked `Autonion-Extension` folder, or extract `Autonion-Extension-1.0.1.zip` and load its root folder. The older `Autonion-Extension.zip` and Android/Firefox extensions do not contain this update.
-3. Check the extension popup says it is connected to the desktop agent. Both browsers must connect to the same agent endpoint.
+2. Extract `Autonion-Extension-1.0.2.zip`. In each Chromium browser you want to automate, open the extensions page and use **Load unpacked** to select the folder containing `manifest.json`. If you updated an existing folder, click **Reload**.
+3. Confirm that the browser lists version **1.0.2** and the extension popup shows a connection to the Agent. Both browsers must connect to the same Agent. In Flow Builder, check that the browser picker lists a tab from each browser. If you loaded a new extension folder, pick the source and destination again.
 4. If the source is a local `.html` file, enable **Allow access to file URLs** in the extension's details. For embedded pages, select the correct frame in the picker.
 
 ## Your first-name / last-name / email workflow
@@ -88,6 +90,6 @@ Open `examples/browser-flow/source.html` and `destination.html` in two browser w
 
 Extraction takes a snapshot of currently loaded DOM rows, including rows below the viewport. It does not fetch pagination or materialize virtualized records. Load those records first or use separate flows per page. Up to 1,000 source rows are accepted per extraction.
 
-Browser-internal pages, inaccessible frames, shadow DOM, and embedded webviews that cannot load the Autonion extension are not supported by the DOM picker. If the right-hand panel in your screenshot is inside another app rather than an extension-enabled browser, open that HTML page in Chrome or Edge first. Desktop coordinate/UIA actions remain available for other apps.
+The DOM picker cannot reach browser-internal pages, inaccessible frames, shadow DOM or embedded webviews that cannot load the Autonion extension. For a form embedded in another app, open the page in Chrome or Edge with the extension loaded. For native Windows controls, use desktop coordinates or UI Automation.
 
-The change was exercised against local browser fixtures and automated flow tests. The exact third-party form in the screenshot still needs its elements picked and tested locally.
+The browser workflow was tested with local fixtures and automated flow tests. Before using a new form, preview one sample record and confirm each value lands in the intended field.

@@ -637,10 +637,6 @@ class DesktopAgentService {
     String? lastActionFingerprint;
     int consecutiveRepeats = 0;
     const maxConsecutiveRepeats = 2;
-    final observationTier =
-        tier == AutomationTier.accessibilityOnly && _needsVisualFeedback(goal)
-        ? AutomationTier.treeWithThumbnail
-        : tier;
 
     try {
       var native = WindowTask.parse(goal);
@@ -730,9 +726,7 @@ class DesktopAgentService {
         _log.info('DesktopAgent', '--- Step $steps ---');
 
         // 1. Observe Screen
-        final screenState = await _run!.wait(
-          _a11y.getScreenState(observationTier),
-        );
+        final screenState = await _observe(tier);
         if (_stopRequested) {
           _log.warn(
             'DesktopAgent',
@@ -1123,9 +1117,7 @@ class DesktopAgentService {
             onProgress?.call('Checking the active text field...');
             continue;
           }
-          final finalState = await _run!.wait(
-            _a11y.getScreenState(observationTier),
-          );
+          final finalState = await _observe(tier);
           final verified =
               finalState.observationComplete &&
               !finalState.activeWindowIsSystemSurface &&
@@ -1536,24 +1528,13 @@ class DesktopAgentService {
     return x >= left && y >= top && x <= right && y <= bottom;
   }
 
-  bool _needsVisualFeedback(String goal) {
-    final normalized = goal.toLowerCase();
-    const visualTerms = {
-      'paint',
-      'canvas',
-      'draw',
-      'sketch',
-      'drag',
-      'drop',
-      'slider',
-      'resize',
-      'crop',
-      'screenshot',
-      'screen shot',
-      'select area',
-      'freehand',
-    };
-    return visualTerms.any(normalized.contains);
+  Future<ScreenState> _observe(AutomationTier tier) async {
+    // A prompt cannot authorize image sharing. Apply the same boundary to
+    // planning and verification, even if a worker returns an unexpected image.
+    final state = await _run!.wait(_a11y.getScreenState(tier));
+    return tier == AutomationTier.accessibilityOnly
+        ? state.withoutScreenshot()
+        : state;
   }
 
   Future<bool> _tryRunDeterministicScreenshotCommand(

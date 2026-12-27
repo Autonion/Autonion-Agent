@@ -20,6 +20,27 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test(
+    'an extension without Flow Builder registration gets setup guidance',
+    () async {
+      final ws = WebSocketService();
+      try {
+        await expectLater(
+          FlowBrowserService(ws).listTabs(),
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              contains('Autonion Extension 1.0.2'),
+            ),
+          ),
+        );
+      } finally {
+        ws.dispose();
+      }
+    },
+  );
+
+  test(
     'two browser connections route requests and responses independently and survive a disconnect',
     () async {
       final ws = WebSocketService();

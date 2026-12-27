@@ -25,6 +25,7 @@ $buildNumber = $packageMatch.Groups[2].Value
 if ($appMatch.Groups[1].Value -ne $version) {
     throw 'Version mismatch: pubspec.yaml and AppConfig.appVersion must match before publishing.'
 }
+& (Join-Path $PSScriptRoot 'verify_release_workers.ps1')
 Write-Host "Validated release version $version+$buildNumber. Publish as GitHub tag v$version."
 if ($ValidateOnly) { return }
 if (!(Test-Path -LiteralPath $IsccPath)) { throw "Inno Setup compiler not found: $IsccPath" }
@@ -47,11 +48,12 @@ try {
     }
 
     $bundle = Split-Path -Parent $appExe
-    foreach ($file in 'autonion_unlock_helper.exe','data/app.so','flutter_windows.dll','python/desktop_agent.py','python/native_apps.py','python/unlock_verification.py') {
+    foreach ($file in 'autonion_unlock_helper.exe','data/app.so','flutter_windows.dll') {
         if (!(Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) {
             throw "Incomplete Windows release, missing $file."
         }
     }
+    & (Join-Path $PSScriptRoot 'verify_release_workers.ps1') -BundlePath $bundle
     & $IsccPath /Qp (Join-Path $projectRoot 'setup.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed.' }
     $installer = Join-Path $projectRoot 'Output/Autonion Agent.exe'

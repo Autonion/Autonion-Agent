@@ -5721,12 +5721,12 @@ class DesktopAgent:
             self.send_response(cmd_id, success=False, error=str(exc))
 
     def _capture_screenshot(self, tier):
-        if tier == "accessibilityOnly":
-            self.last_screenshot_info = {}
+        self.last_screenshot_info = {}
+        self.pending_capture_bounds = None
+        if tier not in ("treeWithThumbnail", "treeWithFullScreenshot"):
             return {}
 
         errors = []
-        self.pending_capture_bounds = None
         for source, capture in (
             ("mss", self._capture_with_mss),
             ("pyautogui", self._capture_with_pyautogui),
